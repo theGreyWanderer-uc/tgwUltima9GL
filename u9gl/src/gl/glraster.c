@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <math.h>
+#include "glmousemap.h"
 #include <GL/gl.h>
 #include <stdint.h>
 #include <string.h>
@@ -1578,6 +1579,86 @@ static int interface_mark(const GlRun *r, float engineW, float engineH)
     return interface_run(r);
 }
 
+/* scaled interface boxes of the last frame, so the mouse can be mapped back */
+static int g_uiBackdrop;
+static float *g_runCx, *g_runCy, *g_runSx, *g_runSy, *g_runRx, *g_runRy;
+static unsigned char *g_runHud;
+static unsigned g_runCxCap;
+typedef struct { float x0,y0,x1,y1,f,fx,cx,cy,sx,sy,rx,ry,eh; int top; int hud; int tex; unsigned count; float ox0,oy0,ox1,oy1; } UiBox;
+static UiBox g_uiBox[256], g_uiBoxPrev[256];
+static unsigned g_uiBoxPrevN;
+static unsigned g_uiBoxN;
+
+static void ui_fwd(int hud, int top, float cx, float cy, float sx, float sy, float f, float fx,
+                   float eh, float *x, float *y)
+{
+    *x = sx + (*x - cx) * fx;
+    *y = hud ? (top ? *y * f : eh - (eh - *y) * f) : sy + (*y - cy) * f;
+}
+
+int u9gl_ui_unmap(float *x, float *y, float *rx, float *ry)
+{
+    unsigned k;
+    for (k = g_uiBoxN; k-- > 0; ) {   /* last drawn = on top */
+        const UiBox *b = &g_uiBox[k];
+        if (b->x1 - b->x0 < 300.0f && b->y1 - b->y0 < 300.0f) continue;   /* a held icon, not a window */
+        if (*x >= b->x0 && *x <= b->x1 && *y >= b->y0 && *y <= b->y1) {
+            *x = b->cx + (*x - b->sx) / b->fx;
+            *y = b->hud ? (b->top ? *y / b->f : b->eh - (b->eh - *y) / b->f)
+                        : b->cy + (*y - b->sy) / b->f;
+            if (rx) *rx = b->rx;
+            if (ry) *ry = b->ry;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int ui_fwd_boxes(const UiBox *bx, unsigned n, float *x, float *y)
+{
+    unsigned k;
+    for (k = n; k-- > 0; ) {
+        const UiBox *b = &bx[k];
+        if (b->x1 - b->x0 < 300.0f && b->y1 - b->y0 < 300.0f) continue;
+        if (*x >= b->ox0 && *x <= b->ox1 && *y >= b->oy0 && *y <= b->oy1) {
+            ui_fwd(b->hud, b->top, b->cx, b->cy, b->sx, b->sy, b->f, b->fx, b->eh, x, y);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* a position in the game's own interface space -> where that spot is drawn now */
+int u9gl_ui_fwd(float *x, float *y) { return ui_fwd_boxes(g_uiBox, g_uiBoxN, x, y); }
+
+/* the mouse cursor: the engine draws it as one 127x127 (of 640x480) quad whose picture sits in
+ * its top-left corner; the aiming reticle (tex 1900) is drawn at the pointer as well */
+static int cursor_run(const GlRun *r, float W, float H)
+{
+    float gw = (r->x1 - r->x0) * 640.0f / W, gh = (r->y1 - r->y0) * 480.0f / H;
+    if (r->texId == 1900) return 1;
+    return r->count == 6 && gw > 124.0f && gw < 130.0f && gh > 124.0f && gh < 130.0f;
+}
+
+static int ui_unstretch(void)
+{
+    static int v = -1;
+    if (v < 0) v = u9cfg_int("ui_unstretch", 0) ? 1 : 0;
+    return v;
+}
+
+/* ui_scale (percent, 100 = off): enlarges the game's interface (belt, bars, compass) so it stays
+ * readable on a very wide picture. Prototype: picture only, the game's click areas are untouched. */
+static int ui_scale_pct(void)
+{
+    static int pct = -1;
+    if (pct < 0) {
+        int v = u9cfg_int("ui_scale", 100);
+        pct = v < 50 ? 50 : v > 400 ? 400 : v;
+    }
+    return pct;
+}
+
 static int glare_scale(const GlRun *r)
 {
     return (r->texId < 0 && r->zMin <= 10.0f && glare_colour(r)) ? u9rays_glare() : 100;
@@ -2419,6 +2500,106 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
         capture_view(engineW, engineH, vx, vy, vw, vh, wbuf ? 2 : g_depthMode);
         book_scan(engineW, engineH);
         wash_scan((float)engineW, (float)engineH);
+        memcpy(g_uiBoxPrev, g_uiBox, g_uiBoxN * sizeof g_uiBox[0]);
+        g_uiBoxPrevN = g_uiBoxN;
+        g_uiBoxN = 0;
+        {   /* a full-screen backdrop (the journal) is a grid of big tiles covering the picture */
+            unsigned bi, bn = 0;
+            float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+            for (bi = 0; bi < g_runCount; bi++) {
+                const GlRun *br = &g_runs[bi];
+                if (!br->count || br->x1 - br->x0 < 1000.0f || br->y1 - br->y0 < 1000.0f ||
+                    !interface_mark(br, (float)engineW, (float)engineH)) continue;
+                bn++;
+                if (br->x0 < bx0) bx0 = br->x0;
+                if (br->y0 < by0) by0 = br->y0;
+                if (br->x1 > bx1) bx1 = br->x1;
+                if (br->y1 > by1) by1 = br->y1;
+            }
+            g_uiBackdrop = bn >= 4 && bx1 - bx0 >= 0.9f * (float)engineW &&
+                           by1 - by0 >= 0.9f * (float)engineH;
+        }
+        {   /* loose containers (bag, inventory) are scaled about their own centre so they can
+             * be dragged over the whole picture; the HUD bars stay centred on the screen */
+            unsigned ci, cj, cn = 0, cand[256];
+            int par[256];
+            float eh = (float)engineH;
+            if (g_runCxCap < g_runCount) {
+                g_runCxCap = g_runCount + 256u;
+                g_runCx  = realloc(g_runCx,  g_runCxCap * sizeof *g_runCx);
+                g_runCy  = realloc(g_runCy,  g_runCxCap * sizeof *g_runCy);
+                g_runHud = realloc(g_runHud, g_runCxCap * sizeof *g_runHud);
+                g_runSx = realloc(g_runSx, g_runCxCap * sizeof *g_runSx);
+                g_runSy = realloc(g_runSy, g_runCxCap * sizeof *g_runSy);
+                g_runRx = realloc(g_runRx, g_runCxCap * sizeof *g_runRx);
+                g_runRy = realloc(g_runRy, g_runCxCap * sizeof *g_runRy);
+                if (!g_runCx || !g_runCy || !g_runHud || !g_runSx || !g_runSy || !g_runRx || !g_runRy) {
+                    g_runCxCap = 0; g_runCx = g_runCy = g_runSx = g_runSy = g_runRx = g_runRy = NULL; g_runHud = NULL;
+                }
+            }
+            if (g_runHud) {
+                for (ci = 0; ci < g_runCount; ci++) {
+                    const GlRun *cr = &g_runs[ci];
+                    g_runHud[ci] = 1; g_runCx[ci] = g_runSx[ci] = (float)engineW * 0.5f; g_runCy[ci] = g_runSy[ci] = eh * 0.5f; g_runRx[ci] = g_runRy[ci] = 1.0f;
+                    if (!cr->count || cn >= 256 || !interface_mark(cr, (float)engineW, eh)) continue;
+                    if (cursor_run(cr, (float)engineW, eh)) continue;   /* the mouse cursor */
+                    if (g_uiBackdrop && cr->x1 - cr->x0 >= 1000.0f && cr->y1 - cr->y0 >= 1000.0f) continue;
+                    if ((cr->y0 <= 8.0f || cr->y1 >= eh - 8.0f) && cr->y1 - cr->y0 < 500.0f) continue;
+                    g_runHud[ci] = 0;
+                    par[cn] = (int)cn; cand[cn++] = ci;
+                }
+                for (ci = 0; ci < cn; ci++)
+                    for (cj = ci + 1; cj < cn; cj++) {
+                        const GlRun *a = &g_runs[cand[ci]], *b = &g_runs[cand[cj]];
+                        if (a->x0 <= b->x1 + 2.0f && b->x0 <= a->x1 + 2.0f &&
+                            a->y0 <= b->y1 + 2.0f && b->y0 <= a->y1 + 2.0f) {
+                            int ra = par[ci], rb = par[cj], t;
+                            while (par[ra] != ra) ra = par[ra];
+                            while (par[rb] != rb) rb = par[rb];
+                            if (ra != rb) { for (t = 0; t < (int)cn; t++) if (par[t] == rb) par[t] = ra; }
+                        }
+                    }
+                for (ci = 0; ci < cn; ci++) {
+                    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, amax = 0.0f;
+                    /* anchor the group on its big pieces only: small ones (a hover frame, a
+                     * dragged icon) come and go and would make the whole group jump */
+                    for (cj = 0; cj < cn; cj++) {
+                        const GlRun *r = &g_runs[cand[cj]];
+                        float ar = (r->x1 - r->x0) * (r->y1 - r->y0);
+                        if (par[cj] == par[ci] && ar > amax) amax = ar;
+                    }
+                    for (cj = 0; cj < cn; cj++) {
+                        const GlRun *r = &g_runs[cand[cj]];
+                        if (par[cj] != par[ci] || (r->x1 - r->x0) * (r->y1 - r->y0) < 0.25f * amax) continue;
+                        if (r->x0 < x0) x0 = r->x0;
+                        if (r->y0 < y0) y0 = r->y0;
+                        if (r->x1 > x1) x1 = r->x1;
+                        if (r->y1 > y1) y1 = r->y1;
+                    }
+                    {
+                        float W = (float)engineW, H = eh;
+                        float f = (float)ui_scale_pct() / 100.0f, fx = f;
+                        float wo = x1 - x0, ho = y1 - y0, ws, hs, qx = (x0 + x1) * 0.5f, qy = (y0 + y1) * 0.5f;
+                        float sx = qx, sy = qy, rx = 1.0f, ry = 1.0f;
+                        if (ui_unstretch() && W > H * (4.0f / 3.0f)) fx = f * (H * (4.0f / 3.0f)) / W;
+                        ws = wo * fx; hs = ho * f;
+                        /* the game lets a container move only inside 0..W; spread that range over
+                         * the whole picture so the shrunken container reaches every edge */
+                        if (W - wo > 1.0f && W - ws > 1.0f) {
+                            sx = ws * 0.5f + (qx - wo * 0.5f) * (W - ws) / (W - wo);
+                            rx = (W - wo) / (W - ws);
+                        }
+                        if (H - ho > 1.0f && H - hs > 1.0f) {
+                            sy = hs * 0.5f + (qy - ho * 0.5f) * (H - hs) / (H - ho);
+                            ry = (H - ho) / (H - hs);
+                        }
+                        g_runCx[cand[ci]] = qx; g_runCy[cand[ci]] = qy;
+                        g_runSx[cand[ci]] = sx; g_runSy[cand[ci]] = sy;
+                        g_runRx[cand[ci]] = rx; g_runRy[cand[ci]] = ry;
+                    }
+                }
+            }
+        }
         for (i = 0; i < g_runCount; i++)
             if (g_runs[i].count && g_runs[i].epoch > maxEpoch)
                 maxEpoch = g_runs[i].epoch;
@@ -2569,6 +2750,66 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                               fade_run(&g_runs[i]));
             u9metrics_draw((unsigned)g_runs[i].count);
             {
+                static float (*uiKeep)[2];
+                static unsigned uiKeepCap;
+                unsigned uk, un = 0;
+                GlVert *uv = &g_verts[g_runs[i].first];
+                int us = ui_scale_pct();
+                int unst = ui_unstretch();
+                if ((us != 100 || unst) && !g_uiBackdrop &&
+                    (g_runs[i].count <= uiKeepCap || (uiKeep = realloc(uiKeep, (uiKeepCap = g_runs[i].count + 1024u) * sizeof *uiKeep)) != NULL) &&
+                    interface_mark(&g_runs[i], (float)engineW, (float)engineH) &&
+                    /* big pieces are backdrops (the journal's picture is four tiles), not
+                     * controls: leave them alone, whole-screen as the game draws them */
+                    !(g_uiBackdrop && g_runs[i].x1 - g_runs[i].x0 >= 1000.0f &&
+                      g_runs[i].y1 - g_runs[i].y0 >= 1000.0f)) {
+                    float f = (float)us / 100.0f, cx = (float)engineW * 0.5f,
+                          eh = (float)engineH, fx = f, cy = eh * 0.5f;
+                    int top = (g_runs[i].y0 + g_runs[i].y1) * 0.5f < eh * 0.5f;
+                    int hud = 1;
+                    int curs = cursor_run(&g_runs[i], (float)engineW, eh);
+                    float sx = cx, sy = cy, rx = 1.0f, ry = 1.0f;
+                    if (g_runHud && i < g_runCxCap && !g_runHud[i]) {
+                        hud = 0; cx = g_runCx[i]; cy = g_runCy[i];
+                        sx = g_runSx[i]; sy = g_runSy[i]; rx = g_runRx[i]; ry = g_runRy[i];
+                    }
+                    /* the game stretches its 4:3 interface across the whole picture; shrink it
+                     * sideways to a 4:3 box so its parts keep their proportions */
+                    if (unst && (float)engineW > eh * (4.0f / 3.0f))
+                        fx = f * (eh * (4.0f / 3.0f)) / (float)engineW;
+                    un = g_runs[i].count;
+                    if (curs) {   /* the game draws its own cursor where it thinks the mouse is:
+                                   * put it where the mouse really is */
+                        float ccx = g_runs[i].texId == 1900 ? (g_runs[i].x0 + g_runs[i].x1) * 0.5f : g_runs[i].x0 + 2.0f;
+                        float ccy = g_runs[i].texId == 1900 ? (g_runs[i].y0 + g_runs[i].y1) * 0.5f : g_runs[i].y0 + 2.0f;
+                        float tx = ccx, ty = ccy;
+                        if (u9gl_mousemap_last_hit()) ui_fwd_boxes(g_uiBoxPrev, g_uiBoxPrevN, &tx, &ty);
+                        for (uk = 0; uk < un; uk++) {
+                            uiKeep[uk][0] = uv[uk].x;
+                            uiKeep[uk][1] = uv[uk].y;
+                            uv[uk].x += tx - ccx;
+                            uv[uk].y += ty - ccy;
+                        }
+                    } else {
+                    if (g_uiBoxN < 256) {
+                        UiBox *b = &g_uiBox[g_uiBoxN++];
+                        float xa = g_runs[i].x0, xb = g_runs[i].x1, ya = g_runs[i].y0, yb = g_runs[i].y1;
+                        ui_fwd(hud, top, cx, cy, sx, sy, f, fx, eh, &xa, &ya);
+                        ui_fwd(hud, top, cx, cy, sx, sy, f, fx, eh, &xb, &yb);
+                        b->x0 = xa < xb ? xa : xb; b->x1 = xa < xb ? xb : xa;
+                        b->y0 = ya < yb ? ya : yb; b->y1 = ya < yb ? yb : ya;
+                        b->tex = (int)g_runs[i].texId; b->count = (unsigned)g_runs[i].count;
+                        b->ox0 = g_runs[i].x0; b->oy0 = g_runs[i].y0; b->ox1 = g_runs[i].x1; b->oy1 = g_runs[i].y1;
+                        b->f = f; b->fx = fx; b->cx = cx; b->cy = cy; b->sx = sx; b->sy = sy; b->rx = rx; b->ry = ry; b->hud = hud; b->eh = eh; b->top = top;
+                    }
+                    for (uk = 0; uk < un; uk++) {
+                        uiKeep[uk][0] = uv[uk].x;
+                        uiKeep[uk][1] = uv[uk].y;
+                        ui_fwd(hud, top, cx, cy, sx, sy, f, fx, eh, &uv[uk].x, &uv[uk].y);
+                    }
+                    }
+                }
+                {
                 int gs = glare_scale(&g_runs[i]);
                 static unsigned char keep[1024];
                 unsigned k, n = g_runs[i].count <= sizeof keep ? g_runs[i].count : 0;
@@ -2583,6 +2824,11 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                              (GLsizei)g_runs[i].count);
                 if (gs != 100)
                     for (k = 0; k < n; k++) gv[k].rgba[3] = keep[k];
+                }
+                for (uk = 0; uk < un; uk++) {
+                    uv[uk].x = uiKeep[uk][0];
+                    uv[uk].y = uiKeep[uk][1];
+                }
             }
         }
         }

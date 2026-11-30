@@ -66,12 +66,24 @@ static int is_grid_caller(uintptr_t ra)
 
 static int iround(float f) { return f < 0.0f ? (int)(f - 0.5f) : (int)(f + 0.5f); }
 
+int u9gl_ui_unmap(float *x, float *y, float *rx, float *ry);
+int u9gl_ui_fwd(float *x, float *y);
+
+static int g_lastHit;
+static int g_drag;
+
 static BOOL WINAPI h_setCursor(int x, int y)
 {
     uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    if (g_drag && g_active && is_grid_caller(ra)) return TRUE;   /* the mouse is dragging a window: leave the cursor */
     if (g_active && is_grid_caller(ra)) {
         float gx = (float)(x - g_gameOrigin.x) / g_writeX;
         float gy = (float)(y - g_gameOrigin.y) / g_writeY;
+        {   /* the game put the cursor where IT thinks the mouse is: show it where the
+             * shrunken interface draws that spot */
+            float ex = gx * g_readX, ey = gy * g_readY;
+            if (g_lastHit && u9gl_ui_fwd(&ex, &ey)) { gx = ex / g_readX; gy = ey / g_readY; }
+        }
         int nx = g_pic.left + iround(gx * (float)(g_pic.right - g_pic.left) / 640.0f);
         int ny = g_pic.top  + iround(gy * (float)(g_pic.bottom - g_pic.top) / 480.0f);
         if (++g_setsMapped <= 6)
@@ -84,6 +96,7 @@ static BOOL WINAPI h_setCursor(int x, int y)
     }
     return o_setCursor(x, y);
 }
+
 
 static LRESULT CALLBACK hook_getmsg(int code, WPARAM wp, LPARAM lp)
 {
@@ -102,6 +115,31 @@ static LRESULT CALLBACK hook_getmsg(int code, WPARAM wp, LPARAM lp)
             if (gy > 479.9f) gy = 479.9f;
             ex = (int)(((float)(int)gx + 0.5f) * g_readX);
             ey = (int)(((float)(int)gy + 0.5f) * g_readY);
+            {
+                static float dx0, dy0, dpx, dpy, drx = 1.0f, dry = 1.0f;
+                float ux = (float)ex, uy = (float)ey;
+                int hit;
+                if (m->message == WM_LBUTTONUP) {
+                    if (g_drag) { ux = dpx + ((float)ex - dx0) * drx; uy = dpy + ((float)ey - dy0) * dry; }
+                    g_drag = 0;
+                    hit = 1;
+                    if (ux == (float)ex && uy == (float)ey) hit = 0;
+                } else if (g_drag && (m->wParam & MK_LBUTTON)) {
+                    ux = dpx + ((float)ex - dx0) * drx;
+                    uy = dpy + ((float)ey - dy0) * dry;
+                    hit = 1;
+                } else {
+                    g_drag = 0;
+                    hit = u9gl_ui_unmap(&ux, &uy, &drx, &dry);
+                    if (hit && (m->message == WM_LBUTTONDOWN || m->message == WM_LBUTTONDBLCLK)) {
+                        g_drag = 1; dx0 = (float)ex; dy0 = (float)ey; dpx = ux; dpy = uy;
+                    }
+                }
+                g_lastHit = hit;
+                if (hit) { ex = (int)ux; ey = (int)uy; }
+                if (ex < 0) ex = 0;
+                if (ey < 0) ey = 0;
+            }
             if (ex > 32767) ex = 32767;
             if (ey > 32767) ey = 32767;
             m->lParam = MAKELPARAM((WORD)(short)ex, (WORD)(short)ey);
@@ -126,6 +164,8 @@ static void report(void)
 }
 
 static int near1(float a, float b) { float d = a - b; return d > -1.0f && d < 1.0f; }
+
+int u9gl_mousemap_last_hit(void) { return g_lastHit; }
 
 void u9gl_mousemap_tick(void)
 {
