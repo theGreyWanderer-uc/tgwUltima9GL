@@ -2,7 +2,7 @@
 #define U9GL_GLSHADOW_H
 
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include "glpost.h"
 
 typedef void (*U9CasterFn)(void *ctx, unsigned first, unsigned count, unsigned glTex, int cutout);
@@ -58,6 +58,7 @@ extern float    g_sunWorldBlend;
 extern float    g_sunChar;
 extern int      g_sunWalls;
 extern int      g_sunSteady;
+extern int      g_sunEvery;
 extern int      g_sunFreeze;
 extern int      g_sunHold;
 extern int      g_sunSmooth;

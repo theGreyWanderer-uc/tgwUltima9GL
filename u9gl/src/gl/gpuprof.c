@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include <stdio.h>
 #include <string.h>
 #include "gpuprof.h"
@@ -55,8 +55,7 @@ const U9GpuState *u9gpu_state(void) { return &g_state; }
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    return (p >= -1 && p <= 3) ? NULL : (void *)p;
+    return u9gl_getproc(name);
 }
 
 static int setup(void)

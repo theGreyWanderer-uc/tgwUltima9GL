@@ -1,5 +1,6 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -1205,9 +1206,7 @@ static void gpu_frame_begin(void)
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    if (p >= -1 && p <= 3) return NULL;
-    return (void *)p;
+    return u9gl_getproc(name);
 }
 
 static void fail(const char *why)
@@ -2004,7 +2003,7 @@ void u9glpost_begin(int surfW, int surfH, int *frameW, int *frameH)
     int s;
     *frameW = surfW;
     *frameH = surfH;
-    if (!g_want || g_paused || g_failed || surfW <= 0 || surfH <= 0 || !wglGetCurrentContext()) return;
+    if (!g_want || g_paused || g_failed || surfW <= 0 || surfH <= 0 || !u9q_have_context()) return;
     if (!g_loaded) {
         if (!load_entry_points() || !make_program()) return;
         g_loaded = 1;
@@ -2398,7 +2397,7 @@ static float smooth_join(float a, float b)
 
 static void mouse_pixel(const U9FrameView *v, int *px, int *py)
 {
-    HWND hw = WindowFromDC(wglGetCurrentDC());
+    HWND hw = WindowFromDC(u9gl_device_context());
     POINT pt;
     RECT rc;
     *px = v->vx + (int)(v->cx * (float)v->vw / v->engineW);
@@ -4429,7 +4428,7 @@ void u9glpost_pool_command(const char *arg, void (*out)(const char *fmt, ...))
 
 void u9glpost_release(void)
 {
-    if (g_loaded && wglGetCurrentContext()) {
+    if (g_loaded && u9q_have_context()) {
         if (g_bound) fBindFramebuffer(GL_FRAMEBUFFER, 0);
         delete_frame();
         if (g_prog) fDeleteProgram(g_prog);

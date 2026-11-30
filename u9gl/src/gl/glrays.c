@@ -1,5 +1,6 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -224,9 +225,7 @@ int u9rays_air(void)
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    if (p >= -1 && p <= 3) return NULL;
-    return (void *)p;
+    return u9gl_getproc(name);
 }
 
 static void fail(const char *why)
@@ -642,7 +641,7 @@ void u9rays_command(const char *arg, void (*out)(const char *fmt, ...))
 
 void u9rays_release(void)
 {
-    if (g_loaded && !g_failed && wglGetCurrentContext()) {
+    if (g_loaded && !g_failed && u9q_have_context()) {
         delete_targets();
         if (g_mask) fDeleteProgram(g_mask);
         if (g_blur) fDeleteProgram(g_blur);

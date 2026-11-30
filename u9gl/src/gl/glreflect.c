@@ -1,5 +1,6 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,9 +160,7 @@ void u9reflect_init(void)
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    if (p >= -1 && p <= 3) return NULL;
-    return (void *)p;
+    return u9gl_getproc(name);
 }
 
 static void fail(const char *why)
@@ -321,18 +320,10 @@ static int make_targets(int w, int h)
     return 1;
 }
 
+static U9WorldXf g_worldXf;
 static int world_of(const U9FrameView *v, const float *f, float out[3])
 {
-    float q = f[6], w, cs[3];
-    int k;
-    if (q == 0.0f) return 0;
-    w = 1.0f / q;
-    cs[0] = (f[0] - v->cx) * w / v->sx;
-    cs[1] = w;
-    cs[2] = (v->cy - f[1]) * w / v->sy;
-    for (k = 0; k < 3; k++)
-        out[k] = v->m[k * 4] * cs[0] + v->m[k * 4 + 1] * cs[1] + v->m[k * 4 + 2] * cs[2] + v->m[k * 4 + 3];
-    return 1;
+    return u9_world_of(&g_worldXf, v, f, out);
 }
 
 static int on_screen(const U9FrameView *v, const float p[3])
@@ -827,7 +818,7 @@ void u9reflect_report(void (*out)(const char *fmt, ...))
 
 void u9reflect_release(void)
 {
-    if (g_loaded && !g_failed && wglGetCurrentContext()) {
+    if (g_loaded && !g_failed && u9q_have_context()) {
         delete_targets();
         if (g_prog) fDeleteProgram(g_prog);
     }

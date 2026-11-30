@@ -1,5 +1,6 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -221,9 +222,7 @@ void u9ao_init(void)
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    if (p >= -1 && p <= 3) return NULL;
-    return (void *)p;
+    return u9gl_getproc(name);
 }
 
 static void fail(const char *why)
@@ -535,7 +534,7 @@ void u9contact_command(const char *arg, void (*out)(const char *fmt, ...))
 
 void u9ao_release(void)
 {
-    if (g_loaded && !g_failed && wglGetCurrentContext()) {
+    if (g_loaded && !g_failed && u9q_have_context()) {
         delete_targets();
         if (g_prog) fDeleteProgram(g_prog);
         if (g_blurProg) fDeleteProgram(g_blurProg);

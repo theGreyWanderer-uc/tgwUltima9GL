@@ -200,6 +200,11 @@ static void shadow_command(const char *v, void (*out)(const char *fmt, ...))
         if (!g_sunMemory) u9shadow_sun_forget();
         out(g_sunMemory ? "sun shadow memory on: roofs above the camera kept after they leave the screen"
                         : "sun shadow memory off: only what is on screen casts");
+    } else if (!strncmp(v, "every ", 6)) {
+        g_sunEvery = atoi(v + 6);
+        if (g_sunEvery < 1) g_sunEvery = 1;
+        if (g_sunEvery > 4) g_sunEvery = 4;
+        out("the sun's maps are drawn every %d frame(s)", g_sunEvery);
     } else if (!strncmp(v, "keep ", 5)) {
         g_sunKeepS = atoi(v + 5);
         if (g_sunKeepS < 1) g_sunKeepS = 1;

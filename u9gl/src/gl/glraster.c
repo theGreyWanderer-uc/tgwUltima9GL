@@ -1,7 +1,8 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <math.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -89,7 +90,9 @@ typedef struct {
 
 #define U9GL_BF_VERTS   (64 * 1024 * 3)
 #define U9GL_BF_RUNS    2048
-static GlVert   g_verts[U9GL_MAX_VERTS + U9GL_BF_VERTS];
+static GlVert   g_vertsBuf[2][U9GL_MAX_VERTS + U9GL_BF_VERTS];
+static unsigned g_vcur;
+#define g_verts (g_vertsBuf[g_vcur])
 static unsigned g_count;
 static unsigned g_dropped;
 
@@ -268,7 +271,9 @@ static void read_switches(void)
 
 static unsigned char to_byte(float v)
 {
-    int i = (int)(v + 0.5f);
+    /* lrintf compiles to a bare fistp; the (int) cast costs a control-word
+       round trip per call on the x87 FPU (32-bit build, no SSE). */
+    int i = (int)lrintf(v);
     if (i < 0)   i = 0;
     if (i > 255) i = 255;
     return (unsigned char)i;
@@ -952,8 +957,21 @@ static float fogb_density(float w)
     if (w <= g_fogBw[0])  v = (float)g_fogBTable[0];
     else if (w >= g_fogBw[hi]) v = (float)g_fogBTable[hi];
     else {
-        while (hi - lo > 1) { mid = (lo + hi) / 2;
-                              if (w < g_fogBw[mid]) hi = mid; else lo = mid; }
+        /* g_fogBw has four points an octave (2^e, 2^e*8/7, *4/3, *8/5), so the index
+           follows from the float's exponent and at most three compares; the search
+           below stays for what that cannot place (NaN, out of range). */
+        union { float f; unsigned u; } bits;
+        unsigned ex;
+        bits.f = w;
+        ex = (bits.u >> 23) - 127u;
+        if (ex < 15u) {
+            const float *g = &g_fogBw[4u * ex];
+            lo = 4u * ex + (w >= g[1]) + (w >= g[2]) + (w >= g[3]);
+            hi = lo + 1u;
+        } else {
+            while (hi - lo > 1) { mid = (lo + hi) / 2;
+                                  if (w < g_fogBw[mid]) hi = mid; else lo = mid; }
+        }
         t = (w - g_fogBw[lo]) / (g_fogBw[hi] - g_fogBw[lo]);
         v = (float)g_fogBTable[lo] + t * ((float)g_fogBTable[hi] - (float)g_fogBTable[lo]);
     }
@@ -1711,6 +1729,38 @@ void u9gl_wbuf_end(void);
 
 static U9FrameView g_view;
 
+unsigned u9gl_tex_changes(void);
+
+/* GL state the run loop sets again and again with the same value. Every call crosses into the
+   driver (through Wine here), so a call that changes nothing is skipped. The cache is cleared
+   at the start of the loop, since anything between frames may have changed the state. */
+typedef struct { int mn, mg; float an; signed char wS, wT; } TexSt;
+#define TEXST_N 8192
+static TexSt    g_texSt[TEXST_N];
+static unsigned g_texStChanges = ~0u;
+static int      g_stTex2d, g_stTexEnv, g_stDepthTest, g_stDepthMask, g_stBlendAdd, g_stAlphaTest;
+static int      g_stExact, g_stBloomMask;
+static float    g_stAlphaRef;
+
+static void gl_state_forget(void)
+{
+    g_stTex2d = g_stTexEnv = g_stDepthTest = g_stDepthMask = g_stBlendAdd = g_stAlphaTest = -1;
+    g_stExact = g_stBloomMask = -1;
+    g_stAlphaRef = -1.0f;
+}
+
+static TexSt *texst_for(GLuint tex, TexSt *scratch)
+{
+    unsigned c = u9gl_tex_changes();
+    if (c != g_texStChanges) {
+        memset(g_texSt, 0xFF, sizeof g_texSt);
+        g_texStChanges = c;
+    }
+    if (tex < TEXST_N) return &g_texSt[tex];
+    memset(scratch, 0xFF, sizeof *scratch);
+    return scratch;
+}
+
 int u9gl_frame_view(U9FrameView *out)
 {
     if (!g_view.valid) return 0;
@@ -1757,10 +1807,20 @@ int u9gl_sheet_measure(int (*listed)(int texId), float lo[3], float hi[3], float
     return 1;
 }
 
-unsigned u9gl_casters(void (*fn)(void *ctx, unsigned first, unsigned count, unsigned glTex, int cutout),
-                      void *ctx)
+/* The runs that cast shadows, as indices into g_lastRuns. They depend only on the runs,
+   which change once a frame, and u9gl_casters() is walked many times a frame (box culling,
+   each sun map, the memory, the reflections), so the test is made once, when the runs are
+   filed, not on every walk. */
+static unsigned g_casterIdx[U9GL_MAX_RUNS];
+static unsigned g_casterN;
+static unsigned g_casterBfIdx[U9GL_BF_RUNS], g_casterBfTex[U9GL_BF_RUNS];
+static unsigned char g_casterBfCut[U9GL_BF_RUNS];
+static unsigned g_casterBfN;
+
+static void caster_list_build(void)
 {
-    unsigned i, n = 0;
+    unsigned i;
+    g_casterN = 0;
     for (i = 0; i < g_lastRunCount; i++) {
         const GlRun *r = &g_lastRuns[i];
         if (!r->count || !r->depthWrite || r->blendAdd || r->deferred == 2 || r->src == 34 ||
@@ -1769,10 +1829,9 @@ unsigned u9gl_casters(void (*fn)(void *ctx, unsigned first, unsigned count, unsi
             r->texId == U9TEX_WATER ||
             near_ui(r))
             continue;
-        g_casterAnim = r->anim;
-        fn(ctx, r->first, r->count, r->glTex, r->alphaTest || r->chroma);
-        n++;
+        g_casterIdx[g_casterN++] = i;
     }
+    g_casterBfN = 0;
     for (i = 0; i < g_lastBfRunCount; i++) {
         const GlRun *r = &g_lastBfRuns[i];
         unsigned tex = 0, j;
@@ -1785,8 +1844,26 @@ unsigned u9gl_casters(void (*fn)(void *ctx, unsigned first, unsigned count, unsi
         if (cut)
             for (j = 0; j < g_lastRunCount && !tex; j++)
                 if (g_lastRuns[j].texId == r->texId && g_lastRuns[j].texId2 == r->texId2) tex = g_lastRuns[j].glTex;
+        g_casterBfIdx[g_casterBfN] = i;
+        g_casterBfTex[g_casterBfN] = tex;
+        g_casterBfCut[g_casterBfN++] = (unsigned char)cut;
+    }
+}
+
+unsigned u9gl_casters(void (*fn)(void *ctx, unsigned first, unsigned count, unsigned glTex, int cutout),
+                      void *ctx)
+{
+    unsigned k, n = 0;
+    for (k = 0; k < g_casterN; k++) {
+        const GlRun *r = &g_lastRuns[g_casterIdx[k]];
         g_casterAnim = r->anim;
-        fn(ctx, r->first, r->count, tex, cut);
+        fn(ctx, r->first, r->count, r->glTex, r->alphaTest || r->chroma);
+        n++;
+    }
+    for (k = 0; k < g_casterBfN; k++) {
+        const GlRun *r = &g_lastBfRuns[g_casterBfIdx[k]];
+        g_casterAnim = r->anim;
+        fn(ctx, r->first, r->count, g_casterBfTex[k], g_casterBfCut[k]);
         n++;
     }
     g_casterAnim = 0;
@@ -2316,6 +2393,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
 
     g_view.valid = 0;
 
+    u9q_region(g_verts, sizeof g_vertsBuf[0]);
     read_switches();
     fog_report();
 
@@ -2373,10 +2451,10 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
         if (!g_fogBProbed) {
             g_fogBProbed = 1;
             g_fogCoordPointer = (FogCoordPointerFn)(void *)
-                wglGetProcAddress("glFogCoordPointerEXT");
+                u9gl_getproc("glFogCoordPointerEXT");
             if (!g_fogCoordPointer)
                 g_fogCoordPointer = (FogCoordPointerFn)(void *)
-                    wglGetProcAddress("glFogCoordPointer");
+                    u9gl_getproc("glFogCoordPointer");
             u9log_line("GLFOG B fog-coord entry point %s",
                        g_fogCoordPointer ? "present - table fog available"
                                          : "MISSING - table fog stays off");
@@ -2404,6 +2482,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
         static unsigned order[U9GL_MAX_RUNS];
         unsigned n = 0, a, ep, maxEpoch = 0;
         unsigned drawn = 0;
+        float alphaRefNow;
         int noUi = u9shot_pending();
         draw_watch();
         if (g_depthMode == 2 && g_useDepth) {
@@ -2426,6 +2505,8 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
         sort_order_log();
         g_slMovedLast = g_slMoved;
         g_slMoved = 0;
+        gl_state_forget();
+        alphaRefNow = (float)u9cfg_int("alpha_ref", 128) / 255.0f;
         for (ep = 0; ep <= maxEpoch; ep++)
         for (pass = 0; pass < 3; pass++) {
         n = 0;
@@ -2464,55 +2545,68 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                     note_untextured(g_runs[i].texId, g_runs[i].texId2,
                                     g_runs[i].texFmt);
                 if (tex) {
-                    glEnable(GL_TEXTURE_2D);
+                    TexSt scratch, *ts = texst_for(tex, &scratch);
+                    if (g_stTex2d != 1) { glEnable(GL_TEXTURE_2D); g_stTex2d = 1; }
                     glBindTexture(GL_TEXTURE_2D, tex);
-                    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+                    if (g_stTexEnv != 1) { glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); g_stTexEnv = 1; }
                     {
                         int pt = (g_pointMode == 2) ? 1 :
                                  (g_pointMode == 0) ? 0 : g_runs[i].pointFilter;
                         GLint f = pt ? GL_NEAREST : GL_LINEAR;
                         GLint mn = pt ? GL_NEAREST : u9gl_min_filter();
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mn);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+                        if (ts->mn != mn) { glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mn); ts->mn = mn; }
+                        if (ts->mg != f)  { glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f); ts->mg = f; }
                         {
                             float an = u9gl_anisotropy();
-                            if (an > 1.0f)
-                                glTexParameterf(GL_TEXTURE_2D,
-                                                0x84FE ,
-                                                pt ? 1.0f : an);
+                            if (an > 1.0f) {
+                                float want = pt ? 1.0f : an;
+                                if (ts->an != want) { glTexParameterf(GL_TEXTURE_2D, 0x84FE, want); ts->an = want; }
+                            }
                         }
                     }
                     if (g_useClamp) {
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                                        g_runs[i].clampS ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                                        g_runs[i].clampT ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                        signed char wS = g_runs[i].clampS ? 1 : 0, wT = g_runs[i].clampT ? 1 : 0;
+                        if (ts->wS != wS) {
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wS ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                            ts->wS = wS;
+                        }
+                        if (ts->wT != wT) {
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wT ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                            ts->wT = wT;
+                        }
                     }
                 } else {
-                    glDisable(GL_TEXTURE_2D);
+                    if (g_stTex2d != 0) { glDisable(GL_TEXTURE_2D); g_stTex2d = 0; }
                 }
             }
-            if (g_useDepth) glEnable(GL_DEPTH_TEST);
-            else            glDisable(GL_DEPTH_TEST);
+            if (g_stDepthTest != (g_useDepth ? 1 : 0)) {
+                g_stDepthTest = g_useDepth ? 1 : 0;
+                if (g_useDepth) glEnable(GL_DEPTH_TEST);
+                else            glDisable(GL_DEPTH_TEST);
+            }
             {
                 int dw = g_runs[i].depthWrite && g_useDepth &&
                          !g_runs[i].blendAdd &&
                          !g_runs[i].deferred &&
                          !(g_runs[i].texFmt == 0x02 && !u9glpost_effect_depth_write() &&
                            g_runs[i].src != 34 && g_runs[i].zMin > 10.0f && !near_ui(&g_runs[i]));
-                glDepthMask(dw ? GL_TRUE : GL_FALSE);
+                int ex = dw || (wbuf && interface_mark(&g_runs[i], (float)engineW, (float)engineH));
+                int bm = !(wbuf && interface_mark(&g_runs[i], (float)engineW, (float)engineH));
+                if (g_stDepthMask != dw) { g_stDepthMask = dw ? 1 : 0; glDepthMask(dw ? GL_TRUE : GL_FALSE); }
                 if (wbuf) u9gl_wbuf_slack(!dw);
-                u9glpost_exact_mask(dw || (wbuf && interface_mark(&g_runs[i], (float)engineW, (float)engineH)));
-                u9glpost_bloom_mask(!(wbuf && interface_mark(&g_runs[i], (float)engineW, (float)engineH)));
+                if (g_stExact != (ex ? 1 : 0)) { g_stExact = ex ? 1 : 0; u9glpost_exact_mask(ex); }
+                if (g_stBloomMask != (bm ? 1 : 0)) { g_stBloomMask = bm ? 1 : 0; u9glpost_bloom_mask(bm); }
             }
-            glBlendFunc(GL_SRC_ALPHA,
-                        g_runs[i].blendAdd ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+            if (g_stBlendAdd != (g_runs[i].blendAdd ? 1 : 0)) {
+                g_stBlendAdd = g_runs[i].blendAdd ? 1 : 0;
+                glBlendFunc(GL_SRC_ALPHA, g_stBlendAdd ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+            }
             if (g_runs[i].alphaTest || g_runs[i].chroma) {
-                glEnable(GL_ALPHA_TEST);
-                glAlphaFunc(GL_GREATER,
-                            (float)u9cfg_int("alpha_ref", 128) / 255.0f);
+                float aref = alphaRefNow;
+                if (g_stAlphaTest != 1) { glEnable(GL_ALPHA_TEST); g_stAlphaTest = 1; g_stAlphaRef = -1.0f; }
+                if (g_stAlphaRef != aref) { glAlphaFunc(GL_GREATER, aref); g_stAlphaRef = aref; }
             } else {
-                glDisable(GL_ALPHA_TEST);
+                if (g_stAlphaTest != 0) { glDisable(GL_ALPHA_TEST); g_stAlphaTest = 0; }
             }
             if (g_fogBActive && g_fogCoordPointer &&
                 (g_runs[i].deferred == 2) != fogBlack) {
@@ -2553,11 +2647,11 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                          (u9lava_is(g_runs[i].texId) && u9lava_glows()) ||
                          moon_disc(g_runs[i].texId)))
                 u9gl_wbuf_run(g_runs[i].glTex != 0, g_runs[i].alphaTest || g_runs[i].chroma,
-                              (float)u9cfg_int("alpha_ref", 128) / 255.0f, 0, 1, bloom, 0.0f);
+                              alphaRefNow, 0, 1, bloom, 0.0f);
             else if (wbuf)
                 u9gl_wbuf_run(g_runs[i].glTex != 0,
                               g_runs[i].alphaTest || g_runs[i].chroma,
-                              (float)u9cfg_int("alpha_ref", 128) / 255.0f,
+                              alphaRefNow,
                               g_runs[i].depthWrite && g_useDepth && !g_runs[i].blendAdd &&
                               g_runs[i].deferred != 2 &&
                               g_runs[i].texId != U9TEX_BLOB_SHADOW &&
@@ -2573,6 +2667,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                 static unsigned char keep[1024];
                 unsigned k, n = g_runs[i].count <= sizeof keep ? g_runs[i].count : 0;
                 GlVert *gv = &g_verts[g_runs[i].first];
+                if (gs != 100) u9q_stable_off();
                 if (gs != 100)
                     for (k = 0; k < n; k++) {
                         unsigned a = gv[k].rgba[3] * (unsigned)gs / 100u;
@@ -2583,6 +2678,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                              (GLsizei)g_runs[i].count);
                 if (gs != 100)
                     for (k = 0; k < n; k++) gv[k].rgba[3] = keep[k];
+                if (gs != 100) u9q_stable_on();
             }
         }
         }
@@ -2734,6 +2830,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
     g_lastBfTris = g_bfCount / 3;
     g_lastBfRunCount = g_bfRunCount;
     memcpy(g_lastBfRuns, g_bfRuns, g_bfRunCount * sizeof(GlRun));
+    caster_list_build();
     g_bfCount = g_bfRunCount = 0;
     u9gl_anim_draw_frame_end();
     g_u9Anim = 0;
@@ -2764,6 +2861,17 @@ static void account_frame(void)
 unsigned u9gl_frame_additive_tris(void)  { return g_lastAddTris; }
 unsigned u9gl_frame_alphatest_tris(void) { return g_lastAlphaTestTris; }
 
+/* Called once per frame after everything that reads this frame's vertices (the post effects
+   build their shadows from them) and before the frame is sent to the worker: the worker reads
+   these vertices in place, so the next frame is written into the other array. */
+void u9gl_verts_next_frame(void)
+{
+    if (!u9q_recording()) return;   /* nothing reads the vertices in place: keep using one array */
+    u9q_region(NULL, 0);
+    u9q_wait_idle();
+    g_vcur ^= 1;
+}
+
 void u9gl_discard_frame(void)
 {
     account_frame();
@@ -2789,6 +2897,7 @@ void u9gl_discard_frame(void)
     g_lastBfTris = g_bfCount / 3;
     g_lastBfRunCount = g_bfRunCount;
     memcpy(g_lastBfRuns, g_bfRuns, g_bfRunCount * sizeof(GlRun));
+    caster_list_build();
     g_bfCount = g_bfRunCount = 0;
     u9gl_anim_draw_frame_end();
     g_u9Anim = 0;

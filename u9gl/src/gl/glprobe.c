@@ -7,7 +7,8 @@
 #include "console.h"
 #include "snapmode.h"
 #include "keys.h"
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <stdint.h>
 
 #include "../../addresses.h"
@@ -331,6 +332,7 @@ static void resolve_takeover(void)
 }
 
 void     u9gl_discard_frame(void);
+void     u9gl_verts_next_frame(void);
 void     u9gl_set_surface(int w, int h, int scale);
 void     u9gl_picture_box(unsigned engineW, unsigned engineH, int surfW, int surfH,
                           int *x, int *y, int *w, int *h);
@@ -603,6 +605,7 @@ static int u9gl_activate_surface(void)
     } else {
         SetWindowPos(g_wnd, HWND_TOP, 0, 0, w, h, SWP_SHOWWINDOW);
     }
+    u9q_acquire();
     if (!wglMakeCurrent(g_dc, g_rc)) {
         u9log_line("GLREND wglMakeCurrent failed, err=%lu", GetLastError());
         return 0;
@@ -937,9 +940,12 @@ static void confine_cursor(void)
 
 int u9gl_own_present(void *self)
 {
+    int hold;
+    int swappedByQueue = 0;
     if (!self || self != g_boundRenderer || !g_rc)
         return 0;
 
+    u9q_record_install();
     resolve_takeover();
     poll_toggle();
     poll_mark();
@@ -1007,8 +1013,8 @@ int u9gl_own_present(void *self)
         }
     }
 
+    hold = u9cfg_int("hold_context", 1);
     {
-        int hold = u9cfg_int("hold_context", 1);
         if (!hold) wglMakeCurrent(g_dc, g_rc);
 
         if (u9cfg_int("frame_work", 1)) {
@@ -1026,12 +1032,15 @@ int u9gl_own_present(void *self)
         if (!hold) wglMakeCurrent(NULL, NULL);
     }
 
+    u9gl_verts_next_frame();
+    swappedByQueue = u9q_record_frame_end((unsigned)g_glFrames);
     u9gl_dump_poll(g_glFrames);
     u9selfsample_poll();
     if (u9cfg_int("present", 1)) {
-        BOOL swapped = SwapBuffers(g_dc);
+        BOOL swapped = swappedByQueue ? TRUE : SwapBuffers(g_dc);
         u9metrics_present(swapped ? 1 : 0);
     }
+    if (hold) u9q_test_handover(g_dc, g_rc, g_frameW, g_frameH);
     u9metrics_frame_end();
     u9telemetry_frame_end();
 

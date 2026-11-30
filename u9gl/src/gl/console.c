@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include <ctype.h>
 #include <stdint.h>
 #include <stdarg.h>

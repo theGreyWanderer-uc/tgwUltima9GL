@@ -1,5 +1,6 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <math.h>
 #include <stdio.h>
 #include "glpost.h"
@@ -279,6 +280,7 @@ void *U9CALL u9gl_slot_capture(void *self, unsigned toBuffer)
     dc = u9gl_device_context();
     rc = u9gl_render_context();
     if (dc && rc) {
+        u9q_acquire();
         prevDc = wglGetCurrentDC();
         prevRc = wglGetCurrentContext();
         if (wglMakeCurrent(dc, rc)) {
