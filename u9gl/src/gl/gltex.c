@@ -530,16 +530,52 @@ static unsigned g_redownload;
 unsigned u9log_frame(void);
 
 
-static int cached_index(int id, int id2, unsigned fmt, unsigned key)
+/* A hash index over (id, id2, key) for the cache lookups, which ran as a linear scan per
+   draw run (thousands of runs a frame, over ~1,700 entries). It is rebuilt lazily after
+   any change that adds, removes or moves entries (g_hashDirty). The chains keep array
+   order, so a lookup returns the same entry the scan did. */
+#define U9GL_TEXHASH 8192u
+#define U9GL_HASH_NONE 0xFFFFu
+static unsigned short g_hashHead[U9GL_TEXHASH];
+static unsigned short g_hashNext[U9GL_TEXCACHE];
+static int            g_hashDirty = 1;
+
+static unsigned hash_of(int id, int id2, unsigned key)
+{
+    unsigned h = (unsigned)id * 0x9E3779B1u ^ (unsigned)id2 * 0x85EBCA6Bu ^ key * 0xC2B2AE35u;
+    h ^= h >> 15;
+    return h & (U9GL_TEXHASH - 1u);
+}
+
+static void hash_rebuild(void)
 {
     unsigned i;
-    for (i = 0; i < g_cacheCount; i++)
-        if (g_cache[i].id == id && g_cache[i].id2 == id2 &&
-            g_cache[i].fmt == fmt && g_cache[i].key == key) {
-            g_cache[i].lastUsed = u9log_frame();
+    memset(g_hashHead, 0xFF, sizeof g_hashHead);
+    for (i = g_cacheCount; i-- > 0;) {
+        unsigned b = hash_of(g_cache[i].id, g_cache[i].id2, g_cache[i].key);
+        g_hashNext[i] = g_hashHead[b];
+        g_hashHead[b] = (unsigned short)i;
+    }
+    g_hashDirty = 0;
+}
+
+/* The first entry in array order with this id, id2 and key, and this fmt unless anyFmt. */
+static int cache_find(int id, int id2, unsigned key, unsigned fmt, int anyFmt)
+{
+    unsigned i;
+    if (g_hashDirty) hash_rebuild();
+    for (i = g_hashHead[hash_of(id, id2, key)]; i != U9GL_HASH_NONE; i = g_hashNext[i])
+        if (g_cache[i].id == id && g_cache[i].id2 == id2 && g_cache[i].key == key &&
+            (anyFmt || g_cache[i].fmt == fmt))
             return (int)i;
-        }
     return -1;
+}
+
+static int cached_index(int id, int id2, unsigned fmt, unsigned key)
+{
+    int i = cache_find(id, id2, key, fmt, 0);
+    if (i >= 0) g_cache[i].lastUsed = u9log_frame();
+    return i;
 }
 
 static int cached(int id, int id2, unsigned fmt, unsigned key)
@@ -574,6 +610,7 @@ static int evict_one(void)
                    g_cacheCount - 1, (g_texBytes) / (1024u * 1024u));
     g_cache[best] = g_cache[g_cacheCount - 1];
     g_cacheCount--;
+    g_hashDirty = 1;
     return 1;
 }
 
@@ -1490,6 +1527,7 @@ static void dump_texture(int id, int id2, unsigned w, unsigned h, unsigned fmt,
 int u9gl_magenta_keyed(int texId)
 {
     static char list[256];
+    static unsigned char bits[8192];
     static int read;
     if (!read) {
         if (!u9cfg_int("fix_magenta_key", 1)) { read = 1; list[0] = list[1] = 0; return 0; }
@@ -1502,8 +1540,11 @@ int u9gl_magenta_keyed(int texId)
             if (s[i] != ' ') list[n++] = s[i];
         if (n > 1) list[n++] = ',';
         list[n] = 0;
+        if (list[1])
+            for (i = 0; i < 8192u; i++) bits[i] = (unsigned char)u9_id_listed(list, (int)i);
     }
     if (texId < 0 || !list[1]) return 0;
+    if (texId < 8192) return bits[texId];
     return u9_id_listed(list, texId);
 }
 
@@ -1535,6 +1576,7 @@ static unsigned key_magenta(unsigned fmt, const void *data, unsigned w, unsigned
 static int defringe_listed(int texId)
 {
     static char list[256];
+    static unsigned char bits[8192];
     static int read;
     if (!read) {
         const char *s = u9cfg_str("gl_defringe_textures", "2553");
@@ -1545,8 +1587,11 @@ static int defringe_listed(int texId)
             if (s[i] != ' ') list[n++] = s[i];
         if (n > 1) list[n++] = ',';
         list[n] = 0;
+        if (list[1])
+            for (i = 0; i < 8192u; i++) bits[i] = (unsigned char)u9_id_listed(list, (int)i);
     }
     if (texId < 0 || !list[1]) return 0;
+    if (texId < 8192) return bits[texId];
     return u9_id_listed(list, texId);
 }
 
@@ -1718,6 +1763,7 @@ void u9gl_upload_pending(void)
                     g_texBytes -= g_cache[slot].bytes;
                     g_cache[slot] = g_cache[g_cacheCount - 1];
                     g_cacheCount--;
+                    g_hashDirty = 1;
                     refresh = 0;
                     slot = -1;
                 }
@@ -1813,6 +1859,7 @@ void u9gl_upload_pending(void)
                         u9metrics_tex_created(need);
                         g_texBytes += need;
                         e = g_cacheCount++;
+                        g_hashDirty = 1;
                         g_uploads++;
                     }
                     g_cache[e].bytes      = need;
@@ -1901,11 +1948,11 @@ GLuint u9gl_texture_for(const void *renderer, const void *mat, int id, int id2,
 
     if (id < 0) return 0;
 
-    for (i = 0; i < g_cacheCount; i++)
-        if (g_cache[i].id == id && g_cache[i].id2 == id2 &&
-            g_cache[i].key == key &&
-            (g_cache[i].fmt == fmt || !u9cfg_int("tex_match_format", 1)))
-            return g_cache[i].tex;
+    {
+        int hit = cache_find(id, id2, key, fmt, 0);
+        if (hit < 0 && !u9cfg_int("tex_match_format", 1)) hit = cache_find(id, id2, key, fmt, 1);
+        if (hit >= 0) return g_cache[hit].tex;
+    }
 
     if (!mat || !renderer) return 0;
     if (*(const int16_t *)((const char *)mat + U9_MAT_TEXID)  != (int16_t)id ||
@@ -2028,6 +2075,7 @@ GLuint u9gl_texture_for(const void *renderer, const void *mat, int id, int id2,
         g_cache[g_cacheCount].fmt = fmt;
         g_cache[g_cacheCount].overridden = (unsigned char)ovUsed;
         g_cacheCount++;
+        g_hashDirty = 1;
     }
     for (i = 0; i < g_pendCount; i++)
         if (g_pending[i].id == id && g_pending[i].id2 == id2 &&
