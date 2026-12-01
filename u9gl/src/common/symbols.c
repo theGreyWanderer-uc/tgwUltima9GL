@@ -242,6 +242,12 @@ static const SymRow TABLE[U9SYM_COUNT] = {
         { 0x005045B9u, "GridPath_FindStep: CALL 0x0056EAB0, the floor query a grid node is judged by: thiscall on the walker object (slope out, vector out, 0), RET 0xC" },
     [U9SYM_CHASE_LEGGOAL_CALL] =
         { 0x00503C43u, "Pathfinder_Tick case 7: CALL 0x005B37D0, legGoal = lastSeenPos" },
+    [U9SYM_LEVER_READBACK_CALL] =
+        { 0x006329DDu, "Lever drive step 0x00632940: CALL ftol 0x00710E40, pos = (int)(2*acos(w)*deg), the angle read back from the model" },
+    [U9SYM_LEVER_STEP_DOWN_CALL] =
+        { 0x00632A0Fu, "Lever drive step 0x00632940: CALL ftol 0x00710E40, step = (int)(frame_ms*0.2), towards 0" },
+    [U9SYM_LEVER_STEP_UP_CALL] =
+        { 0x00632A4Eu, "Lever drive step 0x00632940: CALL ftol 0x00710E40, step = (int)(frame_ms*-0.2), towards 60" },
     [U9SYM_APPROACH_PATH_CALL] =
         { 0x004BB6BAu, "Caster_ApproachActor (0x004BB690, combatant slot +0xD4): CALL Actor_PathToActor 0x0043D220, thiscall (enemy, dist, speed, wait, moveIfFailed)" },
     [U9SYM_RAIN_SPACE_CALL] =

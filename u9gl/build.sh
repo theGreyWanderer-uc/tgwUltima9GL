@@ -97,6 +97,7 @@ U9LOG_SRC="
     src/fix/bagprobe.c
     src/fix/birdprobe.c
     src/fix/doorfix.c
+    src/fix/leverfix.c
     src/fix/portalfix.c
     src/fix/shrinewatch.c
     src/fix/lightwatch.c

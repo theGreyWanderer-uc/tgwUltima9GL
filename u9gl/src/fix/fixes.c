@@ -15,6 +15,7 @@
 #include "clockfix.h"
 #include "flyerfix.h"
 #include "doorfix.h"
+#include "leverfix.h"
 #include "portalfix.h"
 #include "shrinewatch.h"
 #include "chasegrid.h"
@@ -2994,6 +2995,8 @@ void u9fix_install(void)
 
     u9door_install();
 
+    u9lever_install();
+
     u9portal_install();
 
     u9shrine_install();
@@ -3010,6 +3013,7 @@ void u9fix_report(void)
     u9log_line("cost:");
     u9flyer_report();
     u9door_report();
+    u9lever_report();
     u9portal_report();
     u9shrine_report();
     u9chase_report();
