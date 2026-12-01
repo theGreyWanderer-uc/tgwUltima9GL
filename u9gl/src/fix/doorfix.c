@@ -31,6 +31,7 @@ typedef void *(U9CALL *WorldPosFn)(uintptr_t obj, void *out);
 #define PROC_TYPE_OPEN     0x35
 #define PROC_TYPE_CLOSE    0x36
 #define AJAR_DEG           5.7
+#define AJAR_MAX_DEG       175.0   /* a door never stops short by half a turn: the game counts that door's angles the other way round */
 #define FIX_LINES          200u
 
 typedef void *(__attribute__((fastcall)) *FindProcFn)(uintptr_t obj, int type);
@@ -146,6 +147,12 @@ static double angle_gap(double a, double b)
     return d > 180.0 ? 360.0 - d : d;
 }
 
+static int ajar_gap(double a, double b)
+{
+    double g = angle_gap(a, b);
+    return g > AJAR_DEG && g < AJAR_MAX_DEG;
+}
+
 static void door_line(const char *kind, const char *when, void *proc, unsigned flagsBefore)
 {
     uint32_t  handle = rd32((uintptr_t)proc + PROC_DOOR_HANDLE);
@@ -204,7 +211,7 @@ static void U9CALL h_close(void *self)
     if (state == 1 && obj) {
         int q[4];
         double ang = door_z_angle(obj, q), closed = door_closed_angle(self);
-        if (closed >= 0.0 && angle_gap(ang, closed) > AJAR_DEG) {
+        if (closed >= 0.0 && ajar_gap(ang, closed)) {
             double swing = close_swing(obj, ang, closed);
             int keep = g_fix && swing >= 0.0 && swing <= MAX_CLOSE_SWING;
             g_ajar++;
@@ -306,7 +313,7 @@ static void U9CALL h_use(void *uc)
         int q[4];
         double ang = door_z_angle(obj, q), closed = door_closed_angle_at((uint32_t *)uc);
         double swing = (closed >= 0.0) ? close_swing(obj, ang, closed) : -1.0;
-        if (closed >= 0.0 && angle_gap(ang, closed) > AJAR_DEG && swing > MAX_CLOSE_SWING) {
+        if (closed >= 0.0 && ajar_gap(ang, closed) && swing > MAX_CLOSE_SWING) {
             door_mark_shut(obj);
             g_reconciled++;
             if (g_fixLines < FIX_LINES) {
@@ -319,7 +326,7 @@ static void U9CALL h_use(void *uc)
     } else if (g_fix && obj && !(rd32(obj + 0x14) & DOOR_OPEN_BIT) && !door_busy(obj)) {
         int q[4];
         double ang = door_z_angle(obj, q), closed = door_closed_angle_at((uint32_t *)uc);
-        if (closed >= 0.0 && angle_gap(ang, closed) > AJAR_DEG) {
+        if (closed >= 0.0 && ajar_gap(ang, closed)) {
             double swing = close_swing(obj, ang, closed);
             int fixIt = swing >= 0.0 && swing <= MAX_CLOSE_SWING;
             if (fixIt) {
