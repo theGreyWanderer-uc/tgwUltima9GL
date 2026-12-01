@@ -21,6 +21,7 @@
 #include "breathfix.h"
 #include "diagmove.h"
 #include "mousefix.h"
+#include "ftolfix.h"
 #include "lettbook.h"
 #include "gold.h"
 #include "../common/buildid.h"
@@ -2832,6 +2833,7 @@ void u9fix_install(void)
     u9life_push("f5 stubs", f5_free_stubs);
 
     u9clock_install();
+    u9ftol_install();
 
     if (u9cfg_int("fix_actor_init", 1)) { init_install(); actor_create_install(); }
     else u9log_line("F-4 transient clear disabled by config");

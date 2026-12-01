@@ -112,6 +112,7 @@ U9LOG_SRC="
     src/fix/breathfix.c
     src/fix/diagmove.c
     src/fix/mousefix.c
+    src/fix/ftolfix.c
     src/fix/lettbook.c
     src/fix/trigprobe.c
     src/fix/meshprobe.c
