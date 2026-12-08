@@ -39,10 +39,16 @@ int u9sun_read(U9Sun *s)
     return 1;
 }
 
+extern int g_shadowMerge;
+
 static void shadow_command(const char *v, void (*out)(const char *fmt, ...))
 {
     while (*v == ' ') v++;
-    if (!strcmp(v, "view")) {
+    if (!strcmp(v, "merge on") || !strcmp(v, "merge off")) {
+        g_shadowMerge = v[7] == 'n';
+        out(g_shadowMerge ? "shadow maps: plain runs next to each other drawn with one call"
+                          : "shadow maps: every run drawn alone (as before #24's merge)");
+    } else if (!strcmp(v, "view")) {
         g_sunView = (g_sunView + 1) % 3;
         out(g_sunView == 1 ? "sun shadow view: the near map, top left - near the sun dark, nothing white (again: the far map)"
             : g_sunView == 2 ? "sun shadow view: the far map (again: off)" : "sun shadow view off");
@@ -101,17 +107,17 @@ static void shadow_command(const char *v, void (*out)(const char *fmt, ...))
     } else if (!strncmp(v, "worldblend ", 11)) {
         g_sunWorldBlend = (float)atoi(v + 11) / 100.0f;
         if (g_sunWorldBlend < 0.0f) g_sunWorldBlend = 0.0f;
-        if (g_sunWorldBlend > 1.5f) g_sunWorldBlend = 1.5f;
+        if (g_sunWorldBlend > 2.56f) g_sunWorldBlend = 2.56f;
         out("sun shadow worldblend %d%%: rocks, hills and buildings darken over that wide a ramp past edge-on (0: the stock ramps)",
             (int)(g_sunWorldBlend * 100.0f + 0.5f));
     } else if (!strcmp(v, "world off") || !strncmp(v, "world ", 6)) {
         static float s_lastWorld = 0.0f;
         if (g_sunWorld > 0.0f) s_lastWorld = g_sunWorld;
         if (!strcmp(v, "world off")) g_sunWorld = 0.0f;
-        else if (!strcmp(v, "world on")) g_sunWorld = s_lastWorld > 0.0f ? s_lastWorld : 48.0f;
+        else if (!strcmp(v, "world on")) g_sunWorld = s_lastWorld > 0.0f ? s_lastWorld : 64.0f;
         else g_sunWorld = (float)atoi(v + 6);
         if (g_sunWorld < 0.0f) g_sunWorld = 0.0f;
-        if (g_sunWorld > 200.0f) g_sunWorld = 200.0f;
+        if (g_sunWorld > 256.0f) g_sunWorld = 256.0f;
         if (g_sunWorld > 0.0f) out("sun shadow world %d: the facing-away shade blends across the world's triangles, a normal smoothed over %d units",
                                    (int)g_sunWorld, (int)g_sunWorld);
         else out("sun shadow world off: the world shaded triangle by triangle (before 2026-11-30)");
@@ -209,6 +215,12 @@ static void shadow_command(const char *v, void (*out)(const char *fmt, ...))
         u9log_line("GLSUN shadow memory evict: %s", g_sunEvict ? "on" : "off");
         out(g_sunEvict ? "a full sun shadow memory drops its farthest triangles to make room for new ones"
                        : "a full sun shadow memory turns new triangles away, as before");
+    } else if (!strcmp(v, "roomgone on") || !strcmp(v, "roomgone off")) {
+        g_memRoomGone = v[10] == 'n';
+        u9shadow_sun_forget();
+        u9log_line("GLSUN shadow memory roomgone: %s", g_memRoomGone ? "on" : "off");
+        out(g_memRoomGone ? "indoors, what is gone from the camera's room stops casting (memory cleared)"
+                          : "indoors, the memory keeps whatever it has seen, as before (memory cleared)");
     } else if (!strncmp(v, "margin ", 7)) {
         g_sunMemMargin = (float)atof(v + 7);
         if (g_sunMemMargin < 0.0f) g_sunMemMargin = 0.0f;
@@ -226,7 +238,7 @@ static void shadow_command(const char *v, void (*out)(const char *fmt, ...))
         out("no sun shadow below %.1f deg", (double)g_sunMinElevation);
     } else {
         out("sun shadow on | off | view | debug | strength <percent> | range <units> | size <texels> | min <degrees> |"
-            " memory on|off|only | keep <s> | evict on|off | margin <units> | above <units> | forget | near <units> | cascades on|off | ahead <percent> |"
+            " memory on|off|only | keep <s> | evict on|off | roomgone on|off | margin <units> | above <units> | forget | near <units> | cascades on|off | ahead <percent> |"
             " fade <from> <to> | fade off | bias <units> | cull on|off | walls on|off | step <ms> | xfade <ms> | slope on|off | steady on|off | freeze | hold | smooth on|off | trace [<gl tex>] | probe | water on|off");
     }
 }

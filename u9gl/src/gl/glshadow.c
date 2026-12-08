@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -12,6 +12,8 @@
 #include "glshadow.h"
 #include "glbackface.h"
 #include "shadowcost.h"
+#include "bench.h"
+#include "glqueue.h"
 #include "../common/perfclock.h"
 
 #define GL_FRAMEBUFFER               0x8D40
@@ -83,6 +85,27 @@ int      g_shadowView;
 float    g_shadowNear = 24.0f;
 float    g_shadowFixture = 384.0f;
 float    g_shadowColumn = 48.0f;
+float    g_shadowOwnColumn = 8.0f;
+float    g_shadowOwnFixture = 256.0f;
+int      g_shadowAvSkip;
+float    g_shadowAv[3];
+#define AV_SKIP_R 40.0f
+#define AV_SKIP_H 130.0f
+
+static int av_point(const float p[3])
+{
+    float dx = p[0] - g_shadowAv[0], dy = p[1] - g_shadowAv[1];
+    return dx * dx + dy * dy < AV_SKIP_R * AV_SKIP_R &&
+           p[2] >= g_shadowAv[2] - 8.0f && p[2] <= g_shadowAv[2] + AV_SKIP_H;
+}
+
+static int av_box(const float lo[3], const float hi[3])
+{
+    return g_shadowAvSkip &&
+           lo[0] <= g_shadowAv[0] + AV_SKIP_R && hi[0] >= g_shadowAv[0] - AV_SKIP_R &&
+           lo[1] <= g_shadowAv[1] + AV_SKIP_R && hi[1] >= g_shadowAv[1] - AV_SKIP_R &&
+           lo[2] <= g_shadowAv[2] + AV_SKIP_H && hi[2] >= g_shadowAv[2] - 8.0f;
+}
 float    g_shadowPart = 96.0f;
 int      g_shadowHideBlob = 1;
 int      g_shadowCount = 8;
@@ -110,8 +133,8 @@ int      g_sunSlopeOcc = 1;
 int      g_sunWalls = 1;
 float    g_sunChar = 24.0f;
 float    g_sunCharBlend = 0.6f;
-float    g_sunWorld = 48.0f;
-float    g_sunWorldBlend = 0.3f;
+float    g_sunWorld = 64.0f;
+float    g_sunWorldBlend = 0.32f;
 int      g_sunSteady = 1;
 #define SUN_STEADY_DEG  3.0f
 #define SUN_STEADY_AWAY 2000.0f
@@ -390,9 +413,7 @@ static const char *const k_fs =
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    if (p >= -1 && p <= 3) return NULL;
-    return (void *)p;
+    return u9gl_getproc(name);
 }
 
 static void fail(const char *why)
@@ -560,6 +581,7 @@ typedef struct {
     int      noFixture;
     int      sunMap;
     float    sc[3], spr[3], spu[3], shalf, cam[2], castReach2;
+    unsigned pFirst, pCount;
 } DrawCtx;
 static unsigned char g_skip[MAX_SKIP];
 static unsigned      g_part[MAX_SKIP][2];
@@ -572,16 +594,7 @@ unsigned g_shadowRunsDrawn, g_shadowRunsCulled;
 
 static int world_of(const U9FrameView *v, const float *f, float out[3])
 {
-    float q = f[6], w, cs[3];
-    int k;
-    if (q == 0.0f) return 0;
-    w = 1.0f / q;
-    cs[0] = (f[0] - v->cx) * w / v->sx;
-    cs[1] = w;
-    cs[2] = (v->cy - f[1]) * w / v->sy;
-    for (k = 0; k < 3; k++)
-        out[k] = v->m[k * 4] * cs[0] + v->m[k * 4 + 1] * cs[1] + v->m[k * 4 + 2] * cs[2] + v->m[k * 4 + 3];
-    return 1;
+    return u9_world_of(v, f, out);
 }
 
 static void box_run(void *ctx, unsigned first, unsigned count, unsigned glTex, int cutout)
@@ -717,7 +730,7 @@ static void classify_run(void *ctx, unsigned first, unsigned count, unsigned glT
     const float *lo, *hi;
     int k, stride;
     const char *base;
-    int inRun, column;
+    int inRun, column, avHit;
     unsigned at = c->idx++, t, kept = 0, off;
     (void)glTex; (void)cutout;
     if (at >= MAX_SKIP) return;
@@ -730,7 +743,8 @@ static void classify_run(void *ctx, unsigned first, unsigned count, unsigned glT
     column = g_shadowColumn > 0.0f;
     for (k = 0; k < 2; k++)
         if (c->light[k] < lo[k] - g_shadowColumn || c->light[k] > hi[k] + g_shadowColumn) column = 0;
-    if (!inRun && !column) return;
+    avHit = av_box(lo, hi);
+    if (!inRun && !column && !avHit) return;
     if (g_indexN + count > g_indexCap) {
         unsigned cap = (g_indexN + count) * 2 + 4096;
         GLuint *p = (GLuint *)realloc(g_index, cap * sizeof *p);
@@ -745,7 +759,7 @@ static void classify_run(void *ctx, unsigned first, unsigned count, unsigned glT
         if (!world_of(c->v, (const float *)(base + (size_t)t * (size_t)stride), a) ||
             !world_of(c->v, (const float *)(base + (size_t)(t + 1) * (size_t)stride), b) ||
             !world_of(c->v, (const float *)(base + (size_t)(t + 2) * (size_t)stride), d)) continue;
-        if (fixture_tri(c->light, inRun, column, a, b, d)) {
+        if (fixture_tri(c->light, inRun, column, a, b, d) || (avHit && av_point(a) && av_point(b) && av_point(d))) {
             c->fixtures++;
             continue;
         }
@@ -784,6 +798,18 @@ static int sun_box_wanted(const DrawCtx *c, const float *lo, const float *hi)
     return !(out[0] || out[1] || out[2] || out[3]);
 }
 
+int g_shadowMerge = 1;
+
+static void draw_flush(DrawCtx *c)
+{
+    if (!c->pCount) return;
+    U9B_COUNT(U9B_SHADOW_DRAWS, 1);
+    fUniform1i(uCutout, 0);
+    glDrawArrays(GL_TRIANGLES, (GLint)c->pFirst, (GLsizei)c->pCount);
+    c->tris += c->pCount / 3;
+    c->pCount = 0;
+}
+
 static void draw_run(void *ctx, unsigned first, unsigned count, unsigned glTex, int cutout)
 {
     DrawCtx *c = (DrawCtx *)ctx;
@@ -806,6 +832,15 @@ static void draw_run(void *ctx, unsigned first, unsigned count, unsigned glTex, 
         if (d2 > c->reach * c->reach || ahead < 4.0f) { c->culled++; return; }
     }
     c->drawn++;
+    if (!cut && !part && g_shadowMerge) {
+        if (c->pCount && c->pFirst + c->pCount == first) { c->pCount += count; return; }
+        draw_flush(c);
+        c->pFirst = first;
+        c->pCount = count;
+        return;
+    }
+    draw_flush(c);
+    U9B_COUNT(U9B_SHADOW_DRAWS, 1);
     fUniform1i(uCutout, cut);
     if (cut) glBindTexture(GL_TEXTURE_2D, glTex);
     if (part) {
@@ -911,6 +946,7 @@ GLuint u9shadow_build(const U9FrameView *v, const float pos[3], float reach, int
         fUniform3f(uFm, M[f][0], M[f][1], M[f][2]);
         SC_MARK(U9SC_IN_SWITCH);
         u9gl_casters(draw_run, &ctx);
+        draw_flush(&ctx);
         SC_MARK(U9SC_IN_RUNS);
         if (memTris) lamp_mem_draw(f);
         SC_MARK(U9SC_IN_MEM);
@@ -994,6 +1030,8 @@ typedef struct {
     unsigned char cutout, live;
     unsigned char anim;
     float    avD, camD;
+    int      sp;
+    DWORD    born;
 } SunTri;
 static SunTri *g_mem;
 static int    *g_memHash;
@@ -1042,6 +1080,93 @@ static void mem_rehash(void)
     }
 }
 
+int g_churnOn;
+enum { CH_REACH, CH_SEEN, CH_ROOM, CH_UNSEEN, CH_EVICT, CH_WHY };
+static const char *const g_chWhyName[CH_WHY] = { "reach", "seen gone", "room gone", "unseen", "evicted" };
+static unsigned g_chNew, g_chNewClip, g_chNewDist[3], g_chNewArea[3];
+static unsigned g_chDrop[CH_WHY], g_chYoung[CH_WHY];
+static DWORD    g_chNow;
+#define CH_TEX 256
+static GLuint   g_chTex[CH_TEX];
+static unsigned g_chTexNew[CH_TEX], g_chTexYoung[CH_TEX], g_chTexClip[CH_TEX];
+static unsigned g_chTexDrop[CH_TEX], g_chTexRev[CH_TEX], g_chRev, g_chRevDist[3];
+static float    g_chTexDist[CH_TEX];
+static int      g_chTexFull;
+int u9gl_tex_engine_id(GLuint tex, int *id2);
+void u9gl_moved_stats(unsigned *lastObjects, unsigned *tableFull);
+
+static int churn_tex(GLuint tex)
+{
+    unsigned s = (tex * 2654435761u) & (CH_TEX - 1), k;
+    for (k = 0; k < CH_TEX; k++, s = (s + 1) & (CH_TEX - 1)) {
+        int used = g_chTexNew[s] || g_chTexYoung[s] || g_chTexDrop[s] || g_chTexRev[s];
+        if (g_chTex[s] == tex && used) return (int)s;
+        if (!used) { g_chTex[s] = tex; return (int)s; }
+    }
+    g_chTexFull = 1;
+    return -1;
+}
+
+static void churn_drop(const SunTri *e, int why)
+{
+    int t = churn_tex(e->tex);
+    g_chDrop[why]++;
+    if (t >= 0) g_chTexDrop[t]++;
+    if (g_chNow - e->born < 2000u) {
+        g_chYoung[why]++;
+        if (t >= 0) g_chTexYoung[t]++;
+    }
+}
+
+static void churn_log(void)
+{
+    int pick[4][4], i, j, k;
+    char buf[4][200];
+    unsigned mvLast, mvFull;
+    u9gl_moved_stats(&mvLast, &mvFull);
+    for (k = 0; k < 4; k++) {
+        const unsigned *cnt = k == 0 ? g_chTexNew : k == 1 ? g_chTexYoung : k == 2 ? g_chTexDrop : g_chTexRev;
+        int len = 0;
+        for (j = 0; j < 4; j++) {
+            pick[k][j] = -1;
+            for (i = 0; i < CH_TEX; i++) {
+                int dup = 0, m;
+                for (m = 0; m < j; m++) dup |= pick[k][m] == i;
+                if (!dup && cnt[i] && (pick[k][j] < 0 || cnt[i] > cnt[pick[k][j]])) pick[k][j] = i;
+            }
+        }
+        buf[k][0] = 0;
+        for (j = 0; j < 4 && pick[k][j] >= 0; j++) {
+            int t = pick[k][j], id2 = 0, id = u9gl_tex_engine_id(g_chTex[t], &id2);
+            if (k == 0)
+                len += snprintf(buf[k] + len, sizeof buf[k] - (size_t)len, "%s tex %d/%d x%u (cut %u, dist %.0f)",
+                                j ? "," : "", id, id2, cnt[t], g_chTexClip[t],
+                                g_chTexNew[t] ? (double)(g_chTexDist[t] / (float)g_chTexNew[t]) : 0.0);
+            else
+                len += snprintf(buf[k] + len, sizeof buf[k] - (size_t)len, "%s tex %d/%d x%u", j ? "," : "", id, id2, cnt[t]);
+            if (len >= (int)sizeof buf[k]) break;
+        }
+    }
+    u9log_line("SUNCHURN new %u (screen-edge cut %u; dist <1000 %u, <3000 %u, beyond %u; area <256 %u, <4096 %u, more %u);"
+               " forgotten %s %u (young %u), %s %u (%u), %s %u (%u), %s %u (%u), %s %u (%u) - young: filed under 2 s before;"
+               " most new:%s; most young forgotten:%s%s; objects marked moved last frame %u (table full %u);"
+               " most forgotten, any age:%s; brought back from forgotten %u (dist <1000 %u, <3000 %u, beyond %u), most:%s",
+               g_chNew, g_chNewClip, g_chNewDist[0], g_chNewDist[1], g_chNewDist[2], g_chNewArea[0], g_chNewArea[1], g_chNewArea[2],
+               g_chWhyName[0], g_chDrop[0], g_chYoung[0], g_chWhyName[1], g_chDrop[1], g_chYoung[1],
+               g_chWhyName[2], g_chDrop[2], g_chYoung[2], g_chWhyName[3], g_chDrop[3], g_chYoung[3],
+               g_chWhyName[4], g_chDrop[4], g_chYoung[4], buf[0], buf[1], g_chTexFull ? " (texture table full)" : "",
+               mvLast, mvFull, buf[2], g_chRev, g_chRevDist[0], g_chRevDist[1], g_chRevDist[2], buf[3]);
+    g_chRev = 0;
+    memset(g_chRevDist, 0, sizeof g_chRevDist);
+    memset(g_chTexDrop, 0, sizeof g_chTexDrop); memset(g_chTexRev, 0, sizeof g_chTexRev);
+    g_chNew = g_chNewClip = 0;
+    memset(g_chNewDist, 0, sizeof g_chNewDist); memset(g_chNewArea, 0, sizeof g_chNewArea);
+    memset(g_chDrop, 0, sizeof g_chDrop); memset(g_chYoung, 0, sizeof g_chYoung);
+    memset(g_chTexNew, 0, sizeof g_chTexNew); memset(g_chTexYoung, 0, sizeof g_chTexYoung);
+    memset(g_chTexClip, 0, sizeof g_chTexClip); memset(g_chTexDist, 0, sizeof g_chTexDist);
+    g_chTexFull = 0;
+}
+
 typedef struct {
     const U9FrameView *v;
     float camX, camY, camZ, reach2;
@@ -1058,6 +1183,8 @@ static unsigned g_memDiagAvKept, g_memDiagAvOldest;
 static unsigned g_memDiagAnimKept, g_memDiagAnimOldest;
 #define MEM_GHOST_MS 3000u
 int  u9gl_caster_anim(void);
+int  u9gl_caster_texid(void);
+static int g_memByTexId = 1;
 void u9gl_anim_draw_stats(unsigned *objects, unsigned *lastObjects);
 int  u9gl_anim_draw_installed(void);
 
@@ -1110,10 +1237,21 @@ static void mem_collect(void *ctx, unsigned first, unsigned count, unsigned glTe
             a = (a ^ (unsigned)q) * 16777619u;
             b = (b + (unsigned)q) * 2246822519u;
         }
-        b ^= glTex ^ (clipped ? 0x9E3779B9u : 0u);
+        {
+            int tid = g_memByTexId ? u9gl_caster_texid() : -1;
+            b ^= (tid >= 0 ? (unsigned)tid * 0x9E3779B1u + 0x5BD1E995u : glTex) ^ (clipped ? 0x9E3779B9u : 0u);
+        }
         for (s = mem_slot(a); g_memHash[s]; s = (s + 1) & (SUN_MEM_HASH - 1)) {
             SunTri *e = &g_mem[g_memHash[s] - 1];
             if (e->keyA == a && e->keyB == b) break;
+        }
+        if (g_churnOn && g_memHash[s] && !g_mem[g_memHash[s] - 1].live) {
+            float mx = (w[0][0] + w[1][0] + w[2][0]) / 3.0f - c->camX, my = (w[0][1] + w[1][1] + w[2][1]) / 3.0f - c->camY;
+            float d = sqrtf(mx * mx + my * my);
+            int t = churn_tex(glTex);
+            g_chRev++;
+            g_chRevDist[d < 1000.0f ? 0 : d < 3000.0f ? 1 : 2]++;
+            if (t >= 0) g_chTexRev[t]++;
         }
         if (!g_memHash[s]) {
             if (g_memN >= SUN_MEM_MAX) { g_memRefused++; continue; }
@@ -1121,6 +1259,22 @@ static void mem_collect(void *ctx, unsigned first, unsigned count, unsigned glTe
             g_mem[g_memN - 1].keyA = a;
             g_mem[g_memN - 1].keyB = b;
             g_mem[g_memN - 1].live = 0;
+            {
+                float mid[3];
+                for (k = 0; k < 3; k++) mid[k] = (w[0][k] + w[1][k] + w[2][k]) / 3.0f;
+                g_mem[g_memN - 1].sp = u9spaces_at(mid, NULL, 0, NULL);
+                g_mem[g_memN - 1].born = c->now;
+                g_mem[g_memN - 1].tex = glTex;
+                if (g_churnOn) {
+                    float dx = mid[0] - c->camX, dy = mid[1] - c->camY, d = sqrtf(dx * dx + dy * dy);
+                    int t = churn_tex(glTex);
+                    g_chNew++;
+                    if (clipped) g_chNewClip++;
+                    g_chNewDist[d < 1000.0f ? 0 : d < 3000.0f ? 1 : 2]++;
+                    g_chNewArea[area < 256.0f ? 0 : area < 4096.0f ? 1 : 2]++;
+                    if (t >= 0) { g_chTexNew[t]++; g_chTexDist[t] += d; if (clipped) g_chTexClip[t]++; }
+                }
+            }
             g_sunMemNew++;
         }
         {
@@ -1218,6 +1372,9 @@ static int mem_group(int n)
 }
 
 int             g_sunEvict = 1;
+int             g_memRoomGone = 1;
+unsigned        g_memRoomDropped;
+static unsigned g_memLogRoom;
 unsigned        g_memEvicted;
 #define EVICT_ROOM  8192
 #define EVICT_KEEP  (SUN_MEM_MAX - EVICT_ROOM)
@@ -1259,6 +1416,7 @@ static int mem_evict(const U9FrameView *v, int n, float r2)
             g_memDead++;
             g_sunMemDropped++;
             g_memEvicted++;
+            if (g_churnOn) churn_drop(e, CH_EVICT);
             if (g_sunMemLive) g_sunMemLive--;
             continue;
         }
@@ -1273,9 +1431,11 @@ static void mem_update(const U9FrameView *v, float range)
     float reach = mem_reach(range), r2 = reach * reach;
     int i, n = 0, j, full = g_memN > SUN_MEM_MAX - 4096;
     float camAt[3];
-    int inRoom;
+    int inRoom, camSp;
     camAt[0] = v->m[3]; camAt[1] = v->m[7]; camAt[2] = v->m[11];
-    inRoom = u9spaces_at(camAt, NULL, 0, NULL) >= 0;
+    camSp = u9spaces_at(camAt, NULL, 0, NULL);
+    inRoom = camSp >= 0;
+    g_chNow = now;
     g_memListN = 0;
     g_memListVer++;
     if (g_memCap < g_memN) {
@@ -1311,12 +1471,25 @@ static void mem_update(const U9FrameView *v, float range)
         }
         for (j = 0; j < 3; j++) mid[j] = (e->p[0][j] + e->p[1][j] + e->p[2][j]) / 3.0f;
         dx = mid[0] - v->m[3]; dy = mid[1] - v->m[7];
-        if (dx * dx + dy * dy > r2 || (!inRoom && e->partial != g_memFrame && on_screen(v, mid)) ||
-            (full && now - e->seen > (DWORD)g_sunKeepS * 1000u)) {
+        if (g_memRoomGone && inRoom && e->sp == camSp && e->partial != g_memFrame && on_screen(v, mid)) {
             e->live = 0;
             g_memDead++;
             g_sunMemDropped++;
+            g_memRoomDropped++;
+            if (g_churnOn) churn_drop(e, CH_ROOM);
             continue;
+        }
+        {
+            int why = dx * dx + dy * dy > r2 ? CH_REACH
+                    : (!inRoom && e->partial != g_memFrame && on_screen(v, mid)) ? CH_SEEN
+                    : (full && now - e->seen > (DWORD)g_sunKeepS * 1000u) ? CH_UNSEEN : -1;
+            if (why >= 0) {
+                e->live = 0;
+                g_memDead++;
+                g_sunMemDropped++;
+                if (g_churnOn) churn_drop(e, why);
+                continue;
+            }
         }
         g_sunMemLive++;
         if (e->anim) {
@@ -1430,11 +1603,24 @@ static void mem_render(void)
     fUniform1i(uMode, 3);
     glVertexPointer(3, GL_FLOAT, 0, g_memBetween ? g_memVtxB : g_memVtx);
     glTexCoordPointer(2, GL_FLOAT, 0, g_memBetween ? g_memTcB : g_memTc);
-    for (r = 0; r < g_memRuns; r++) {
-        if (start[r + 1] == start[r]) continue;
-        fUniform1i(uCutout, g_memRunCut[r]);
-        if (g_memRunCut[r]) glBindTexture(GL_TEXTURE_2D, g_memRunTex[r]);
-        glDrawArrays(GL_TRIANGLES, start[r] * 3, (start[r + 1] - start[r]) * 3);
+    {
+        int pf = 0, pc = 0;
+        for (r = 0; r < g_memRuns; r++) {
+            if (start[r + 1] == start[r]) continue;
+            if (!g_memRunCut[r]) {
+                if (pc && g_shadowMerge && pf + pc == start[r] * 3) { pc += (start[r + 1] - start[r]) * 3; continue; }
+                if (pc) { U9B_COUNT(U9B_SHADOW_DRAWS, 1); fUniform1i(uCutout, 0); glDrawArrays(GL_TRIANGLES, pf, pc); }
+                pf = start[r] * 3;
+                pc = (start[r + 1] - start[r]) * 3;
+                continue;
+            }
+            if (pc) { U9B_COUNT(U9B_SHADOW_DRAWS, 1); fUniform1i(uCutout, 0); glDrawArrays(GL_TRIANGLES, pf, pc); pc = 0; }
+            U9B_COUNT(U9B_SHADOW_DRAWS, 1);
+            fUniform1i(uCutout, 1);
+            glBindTexture(GL_TEXTURE_2D, g_memRunTex[r]);
+            glDrawArrays(GL_TRIANGLES, start[r] * 3, (start[r + 1] - start[r]) * 3);
+        }
+        if (pc) { U9B_COUNT(U9B_SHADOW_DRAWS, 1); fUniform1i(uCutout, 0); glDrawArrays(GL_TRIANGLES, pf, pc); }
     }
 }
 
@@ -1496,14 +1682,18 @@ static void mem_tick(const U9FrameView *v)
                            " camera z %.0f, pitch %.0f deg%s; lamps: %u triangles from it last frame, %u left as fixtures,"
                            " %u us choosing (peaks %u, %u us); choices redone %u - new %u, pass %u, moved %u, reach %u, setting %u;"
                            " kept though not drawn this pass and filed within 80 of the Avatar: %u (oldest %u ms);"
-                           " from animated objects: %u (oldest %u ms); animated objects drawn last frame: %u%s",
+                           " from animated objects: %u (oldest %u ms); animated objects drawn last frame: %u%s;"
+                           " gone from the camera's room: %u%s",
                            g_sunMemLive, g_sunMemDrawn, g_sunMemNew - g_memLogNew, g_sunMemDropped - g_memLogDropped,
                            (unsigned)(mc.now - g_memLogAt), g_sunMemSkipped, (double)cam[2],
                            (double)(asinf(fz) * 57.29578f), g_sunMemory == 2 ? ", memory only" : "",
                            g_shadowMemPrevTris, g_shadowMemPrevFix, g_shadowMemPrevUs, g_shadowMemPeakTris, g_shadowMemPeakUs,
                            g_shadowMemChosen, g_lsWhy[0], g_lsWhy[1], g_lsWhy[2], g_lsWhy[3], g_lsWhy[4],
                            g_memDiagAvKept, g_memDiagAvOldest, g_memDiagAnimKept, g_memDiagAnimOldest, adLast,
-                           u9gl_anim_draw_installed() ? "" : " (marking not installed)");
+                           u9gl_anim_draw_installed() ? "" : " (marking not installed)",
+                           g_memRoomDropped - g_memLogRoom, g_memRoomGone ? "" : " (rule off)");
+                g_memLogRoom = g_memRoomDropped;
+                if (g_churnOn) churn_log();
                 if (g_memDiagAnimKept && g_memDiagAnimOldest > MEM_GHOST_MS)
                     u9log_line("SHADOWGHOST %u remembered triangles from animated objects still cast though not drawn;"
                                " the oldest was last drawn %u ms ago (camera %.0f,%.0f,%.0f)", g_memDiagAnimKept,
@@ -1993,19 +2183,170 @@ static unsigned lamp_select(const float L[3], float reach, int fixture, int slot
     return cnt / 3u;
 }
 
+int g_lmGpu = 1;
+unsigned g_lmGpuUploads, g_lmGpuFaces;
+static unsigned g_lmGpuContent;
+static int      g_lmGpuN;
+static volatile LONG g_lmGpuBroken;
+
+typedef void (APIENTRY *GenBuffersFn)(GLsizei, GLuint *);
+typedef void (APIENTRY *BindBufferFn)(GLenum, GLuint);
+typedef void (APIENTRY *BufferDataFn)(GLenum, ptrdiff_t, const void *, GLenum);
+static GenBuffersFn rGenBuffers;
+static BindBufferFn rBindBuffer;
+static BufferDataFn rBufferData;
+static Uniform1iFn  rUniform1i;
+static GLuint       g_lmVbo;
+
+#define LM_ARRAY_BUFFER 0x8892
+#define LM_STATIC_DRAW  0x88E4
+#define LM_FOG_ARRAY    0x8457
+
+static int lm_gpu_procs(void)
+{
+    if (!rBindBuffer) {
+        rGenBuffers = (GenBuffersFn)u9gl_getproc_raw("glGenBuffers");
+        rBindBuffer = (BindBufferFn)u9gl_getproc_raw("glBindBuffer");
+        rBufferData = (BufferDataFn)u9gl_getproc_raw("glBufferData");
+        rUniform1i  = (Uniform1iFn)u9gl_getproc_raw("glUniform1i");
+        if (!rGenBuffers || !rBindBuffer || !rBufferData || !rUniform1i) {
+            rBindBuffer = NULL;
+            InterlockedExchange(&g_lmGpuBroken, 1);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+typedef struct { int n; } LmUpload;
+
+static void lm_gpu_upload(unsigned long arg)
+{
+    LmUpload *u = (LmUpload *)arg;
+    if (lm_gpu_procs()) {
+        if (!g_lmVbo) rGenBuffers(1, &g_lmVbo);
+        rBindBuffer(LM_ARRAY_BUFFER, g_lmVbo);
+        rBufferData(LM_ARRAY_BUFFER, (ptrdiff_t)u->n * 15 * (ptrdiff_t)sizeof(float), u + 1, LM_STATIC_DRAW);
+        rBindBuffer(LM_ARRAY_BUFFER, 0);
+    }
+    free(u);
+}
+
+typedef struct { int at, n, cut; GLuint tex; } LmDraw;
+typedef struct { int n, draws, idxN; GLint uCut; } LmFace;
+
+static void lm_gpu_face(unsigned long arg)
+{
+    LmFace *p = (LmFace *)arg;
+    const LmDraw *d = (const LmDraw *)(p + 1);
+    const GLuint *idx = (const GLuint *)(d + p->draws);
+    if (g_lmVbo && lm_gpu_procs()) {
+        GLboolean fog = u9gl_real.IsEnabled(LM_FOG_ARRAY), col = u9gl_real.IsEnabled(GL_COLOR_ARRAY);
+        int k;
+        if (fog) u9gl_real.DisableClientState(LM_FOG_ARRAY);
+        if (col) u9gl_real.DisableClientState(GL_COLOR_ARRAY);
+        rBindBuffer(LM_ARRAY_BUFFER, g_lmVbo);
+        u9gl_real.VertexPointer(3, GL_FLOAT, 0, (const void *)0);
+        u9gl_real.TexCoordPointer(2, GL_FLOAT, 0, (const void *)((size_t)p->n * 9 * sizeof(float)));
+        rBindBuffer(LM_ARRAY_BUFFER, 0);
+        for (k = 0; k < p->draws; k++) {
+            rUniform1i(p->uCut, d[k].cut);
+            if (d[k].cut) u9gl_real.BindTexture(GL_TEXTURE_2D, d[k].tex);
+            u9gl_real.DrawElements(GL_TRIANGLES, d[k].n, GL_UNSIGNED_INT, idx + d[k].at);
+        }
+        if (fog) u9gl_real.EnableClientState(LM_FOG_ARRAY);
+        if (col) u9gl_real.EnableClientState(GL_COLOR_ARRAY);
+    }
+    free(p);
+}
+
+static int lm_gpu_ready(void)
+{
+    LmUpload *u;
+    size_t vb, tb;
+    if (!g_lmGpu || g_lmGpuBroken || g_memListN <= 0 || !g_memVtx || !g_memTc) return 0;
+    if (g_lmGpuContent == g_memContent && g_lmGpuN == g_memListN) return 1;
+    vb = (size_t)g_memListN * 9 * sizeof(float);
+    tb = (size_t)g_memListN * 6 * sizeof(float);
+    u = (LmUpload *)malloc(sizeof *u + vb + tb);
+    if (!u) return 0;
+    u->n = g_memListN;
+    memcpy(u + 1, g_memVtx, vb);
+    memcpy((char *)(u + 1) + vb, g_memTc, tb);
+    u9q_call(lm_gpu_upload, (unsigned long)u);
+    g_lmGpuContent = g_memContent;
+    g_lmGpuN = g_memListN;
+    g_lmGpuUploads++;
+    return 1;
+}
+
+static int lm_gpu_draw(int face)
+{
+    int g, first = g_lmSegAt[g_lmFaceSeg[face]], last = g_lmSegAt[g_lmFaceSeg[face + 1]];
+    int nd = 0, pf = 0, pc = 0, segs = g_lmFaceSeg[face + 1] - g_lmFaceSeg[face];
+    LmFace *p;
+    LmDraw *d;
+    if (!lm_gpu_ready()) return 0;
+    if (last <= first) return 1;
+    p = (LmFace *)malloc(sizeof *p + (size_t)(segs + 1) * sizeof *d + (size_t)(last - first) * sizeof(GLuint));
+    if (!p) return 0;
+    d = (LmDraw *)(p + 1);
+#define LM_PUT(a, c, cutf, t) do { d[nd].at = (a) - first; d[nd].n = (c); d[nd].cut = (cutf); d[nd].tex = (t); nd++; \
+                                   U9B_COUNT(U9B_SHADOW_DRAWS, 1); } while (0)
+    for (g = g_lmFaceSeg[face]; g < g_lmFaceSeg[face + 1]; g++) {
+        int n = g_lmSegAt[g + 1] - g_lmSegAt[g], r = g_lmSegRun[g];
+        if (n <= 0) continue;
+        if (!g_memRunCut[r]) {
+            if (pc && g_shadowMerge && pf + pc == g_lmSegAt[g]) { pc += n; continue; }
+            if (pc) LM_PUT(pf, pc, 0, 0);
+            pf = g_lmSegAt[g]; pc = n;
+            continue;
+        }
+        if (pc) { LM_PUT(pf, pc, 0, 0); pc = 0; }
+        LM_PUT(g_lmSegAt[g], n, 1, g_memRunTex[r]);
+    }
+    if (pc) LM_PUT(pf, pc, 0, 0);
+#undef LM_PUT
+    p->n = g_lmGpuN;
+    p->draws = nd;
+    p->idxN = last - first;
+    p->uCut = uCutout;
+    memcpy(d + nd, g_lmIdx + first, (size_t)(last - first) * sizeof(GLuint));
+    u9q_call(lm_gpu_face, (unsigned long)p);
+    g_lmGpuFaces++;
+    return 1;
+}
+
 static void lamp_mem_draw(int face)
 {
     int g;
     fUniform1i(uMode, 4);
+    if (face >= 0 && face <= 5 && lm_gpu_draw(face)) {
+        fUniform1i(uMode, 0);
+        frame_pointers();
+        return;
+    }
     glVertexPointer(3, GL_FLOAT, 0, g_memVtx);
     glTexCoordPointer(2, GL_FLOAT, 0, g_memTc);
     if (face < 0 || face > 5) return;
+    {
+    int pf = 0, pc = 0;
     for (g = g_lmFaceSeg[face]; g < g_lmFaceSeg[face + 1]; g++) {
         int n = g_lmSegAt[g + 1] - g_lmSegAt[g], r = g_lmSegRun[g];
         if (n <= 0) continue;
-        fUniform1i(uCutout, g_memRunCut[r]);
-        if (g_memRunCut[r]) glBindTexture(GL_TEXTURE_2D, g_memRunTex[r]);
+        if (!g_memRunCut[r]) {
+            if (pc && g_shadowMerge && pf + pc == g_lmSegAt[g]) { pc += n; continue; }
+            if (pc) { U9B_COUNT(U9B_SHADOW_DRAWS, 1); fUniform1i(uCutout, 0); glDrawElements(GL_TRIANGLES, pc, GL_UNSIGNED_INT, g_lmIdx + pf); }
+            pf = g_lmSegAt[g]; pc = n;
+            continue;
+        }
+        if (pc) { U9B_COUNT(U9B_SHADOW_DRAWS, 1); fUniform1i(uCutout, 0); glDrawElements(GL_TRIANGLES, pc, GL_UNSIGNED_INT, g_lmIdx + pf); pc = 0; }
+        U9B_COUNT(U9B_SHADOW_DRAWS, 1);
+        fUniform1i(uCutout, 1);
+        glBindTexture(GL_TEXTURE_2D, g_memRunTex[r]);
         glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_INT, g_lmIdx + g_lmSegAt[g]);
+    }
+    if (pc) { U9B_COUNT(U9B_SHADOW_DRAWS, 1); fUniform1i(uCutout, 0); glDrawElements(GL_TRIANGLES, pc, GL_UNSIGNED_INT, g_lmIdx + pf); }
     }
     fUniform1i(uMode, 0);
     frame_pointers();
@@ -2074,7 +2415,7 @@ static int draw_sun_map(const U9FrameView *v, int i, const float r[3], const flo
         float r = g_sunFadeTo + SUN_MEM_SHADOW_REACH;
         ctx.castReach2 = r * r;
     }
-    if (g_sunMemory != 2) u9gl_casters(draw_run, &ctx);
+    if (g_sunMemory != 2) { u9gl_casters(draw_run, &ctx); draw_flush(&ctx); }
     g_sunRunsDrawn[i & 1] = ctx.drawn;
     g_sunRunsCulled[i & 1] = ctx.culled;
     if (g_sunMemory) mem_render();
@@ -2279,6 +2620,7 @@ void u9shadow_draw_view(const U9FrameView *v, int surfW, int surfH)
     fUniform4f(uTop, v->m[3], v->m[7], 1024.0f, v->m[11]);
     memset(&ctx, 0, sizeof ctx);
     u9gl_casters(draw_run, &ctx);
+    draw_flush(&ctx);
     end_casters();
     {
         glDisable(GL_DEPTH_TEST);
@@ -2314,6 +2656,9 @@ void u9shadow_init(void)
     g_lmGrid = u9cfg_int("gl_light_shadow_memory_grid", 0) != 0;
     g_lmRunBox = u9cfg_int("gl_light_shadow_memory_runbox", 0) != 0;
     g_lmKeep = u9cfg_int("gl_light_shadow_memory_keep", 1) != 0;
+    g_lmGpu = u9cfg_int("gl_light_shadow_memory_gpu", 1) != 0;
+    g_churnOn = u9cfg_int("diag_shadow_churn", 0) != 0;
+    g_memByTexId = u9cfg_int("gl_shadow_memory_by_texture", 1) != 0;
     g_sunOn           = u9cfg_int("gl_sun_shadows", 1);
     g_sunStrength     = (float)u9cfg_int("gl_sun_shadow_strength", 60) / 100.0f;
     g_sunRange        = (float)u9cfg_int("gl_sun_shadow_range", 10000);
@@ -2331,12 +2676,12 @@ void u9shadow_init(void)
     if (g_sunCharBlend > 1.5f) g_sunCharBlend = 1.5f;
     if (g_sunChar < 0.0f) g_sunChar = 0.0f;
     if (g_sunChar > 200.0f) g_sunChar = 200.0f;
-    g_sunWorld        = (float)u9cfg_int("gl_sun_shadow_world_smooth", 48);
-    g_sunWorldBlend   = (float)u9cfg_int("gl_sun_shadow_world_blend", 30) / 100.0f;
+    g_sunWorld        = (float)u9cfg_int("gl_sun_shadow_world_smooth", 64);
+    g_sunWorldBlend   = (float)u9cfg_int("gl_sun_shadow_world_blend", 32) / 100.0f;
     if (g_sunWorld < 0.0f) g_sunWorld = 0.0f;
-    if (g_sunWorld > 200.0f) g_sunWorld = 200.0f;
+    if (g_sunWorld > 256.0f) g_sunWorld = 256.0f;
     if (g_sunWorldBlend < 0.0f) g_sunWorldBlend = 0.0f;
-    if (g_sunWorldBlend > 1.5f) g_sunWorldBlend = 1.5f;
+    if (g_sunWorldBlend > 2.56f) g_sunWorldBlend = 2.56f;
     g_sunCull         = u9cfg_int("gl_sun_shadow_cull", 1);
     g_sunStepMs       = u9cfg_int("gl_sun_shadow_step", 2000);
     g_sunXfadeMs      = u9cfg_int("gl_sun_shadow_xfade", 1000);

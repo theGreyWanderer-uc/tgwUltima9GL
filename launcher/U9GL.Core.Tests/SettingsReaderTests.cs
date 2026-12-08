@@ -34,7 +34,7 @@ public sealed class SettingsReaderTests
         File.WriteAllText(_folder.U9glIni, "gl_window_size = 0\n# ==== U9GL launcher settings\ngl_window_size = 2\nmetrics_overlay = 1\n");
 
         var all = SettingsReader.Read(_folder);
-        Assert.AreEqual("1920 × 1080", Setting(all, "resolution").Choice?.Label);
+        Assert.AreEqual("1920 × 1080 (16:9)", Setting(all, "resolution").Choice?.Label);
         Assert.AreEqual("Whole monitor, borderless", Setting(all, "window-size").Choice?.Label, "the last line wins");
         Assert.AreEqual("Disabled while playing", Setting(all, "windows-key").Choice?.Label);
         Assert.AreEqual("Full (the original)", Setting(all, "texture-detail").Choice?.Label);

@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include "../diag/log.h"
 #include "metrics.h"
 #include "glbloom.h"
@@ -103,9 +103,7 @@ static const char *const k_up =
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    if (p >= -1 && p <= 3) return NULL;
-    return (void *)p;
+    return u9gl_getproc(name);
 }
 
 static void fail(const char *why)

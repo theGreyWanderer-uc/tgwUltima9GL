@@ -10,8 +10,8 @@ void *u9inline_hook(uintptr_t target, void *replacement, unsigned stolen,
                     const uint8_t *expect);
 void  u9inline_remove_all(void);
 
-#define U9PATCH_MAX  512
-#define SAVE_MAX     16
+#define U9PATCH_MAX  1024
+#define SAVE_MAX     32
 
 typedef enum {
     ST_INSTALLED = 0,
@@ -118,7 +118,14 @@ static void ensure_registered(void)
     u9life_push("patches", u9patch_remove_all);
 }
 
+static Record *prepare_at(const U9PatchSpec *spec, uint32_t offset);
+
 static Record *prepare(const U9PatchSpec *spec)
+{
+    return prepare_at(spec, 0);
+}
+
+static Record *prepare_at(const U9PatchSpec *spec, uint32_t offset)
 {
     uintptr_t addr;
     Record *r;
@@ -126,6 +133,7 @@ static Record *prepare(const U9PatchSpec *spec)
     unsigned i;
 
     addr = u9sym(spec->target);
+    if (addr) addr += offset;
     if (!addr) {
         r = record_new(spec, 0);
         if (r) r->status = ST_REFUSED_BUILD;
@@ -201,7 +209,13 @@ void *u9patch_install(const U9PatchSpec *spec, void *replacement)
 int u9patch_install_bytes(const U9PatchSpec *spec,
                           const uint8_t *bytes, unsigned n)
 {
-    Record *r = prepare(spec);
+    return u9patch_install_bytes_at(spec, 0, bytes, n);
+}
+
+int u9patch_install_bytes_at(const U9PatchSpec *spec, uint32_t offset,
+                             const uint8_t *bytes, unsigned n)
+{
+    Record *r = prepare_at(spec, offset);
     if (!r) return 0;
     if (n != spec->length) { r->status = ST_REFUSED_MECHANISM; return 0; }
     if (!write_bytes(r->addr, bytes, n)) {

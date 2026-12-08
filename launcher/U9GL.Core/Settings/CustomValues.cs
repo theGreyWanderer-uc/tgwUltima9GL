@@ -9,6 +9,8 @@ public static class CustomValues
         "GameScreenWidth" => "Width",
         "GameScreenHeight" => "Height",
         "avatar_name" => "Name",
+        "gl_light_smooth" or "gl_sun_shadow_world_smooth" => "Units",
+        "gl_light_smooth_blend" or "gl_sun_shadow_world_blend" => "Percent",
         _ => key,
     };
 
@@ -19,6 +21,8 @@ public static class CustomValues
         "avatar_name" => ("Your own name",
             $"Up to {AvatarNameMax} characters: letters, spaces, apostrophes, hyphens and full stops."),
         "GameScreenWidth" or "GameScreenHeight" => ("A custom size", "Any width and height from 320 to 7680."),
+        "gl_light_smooth" or "gl_light_smooth_blend" or "gl_sun_shadow_world_smooth" or "gl_sun_shadow_world_blend"
+            => ("Any value on the slider", "A whole number from 0 to 256."),
         _ => ("A custom value", ""),
     };
 
@@ -38,6 +42,15 @@ public static class CustomValues
 
             case "avatar_name":
                 return CheckName(value);
+
+            case "gl_light_smooth":
+            case "gl_light_smooth_blend":
+            case "gl_sun_shadow_world_smooth":
+            case "gl_sun_shadow_world_blend":
+                if (!int.TryParse(value, out int amount) || amount < 0 || amount > 256)
+                    return "A whole number from 0 to 256.";
+                value = amount.ToString();
+                return null;
 
             default:
                 return null;

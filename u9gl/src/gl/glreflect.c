@@ -1,5 +1,6 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,6 +111,51 @@ static int   *g_runStart, g_runs, g_runCap;
 static unsigned g_frames, g_built, g_fresh, g_fromMem, g_new, g_dropped, g_logNew, g_logDropped;
 static DWORD  g_logAt;
 static int    g_logNow;
+
+static volatile LONG g_readState;
+static int    g_readW, g_readH, g_readN, g_readX0, g_readX1, g_readY0, g_readY1;
+static unsigned g_readErr;
+
+static void refl_clear_errors(unsigned long unused)
+{
+    int k;
+    (void)unused;
+    for (k = 0; k < 16 && u9gl_real.GetError() != GL_NO_ERROR; k++) {}
+}
+
+static void refl_read_target(unsigned long unused)
+{
+    int rw = g_readW, rh = g_readH;
+    unsigned char *px = (unsigned char *)malloc((size_t)rw * (size_t)rh * 4);
+    (void)unused;
+    g_readN = -1;
+    if (px) {
+        int x, y, n = 0, x0 = rw, y0 = rh, x1 = -1, y1 = -1;
+        u9gl_real.ReadPixels(0, 0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        for (y = 0; y < rh; y++)
+            for (x = 0; x < rw; x++)
+                if (px[((size_t)y * (size_t)rw + (size_t)x) * 4 + 3]) {
+                    n++;
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                }
+        g_readErr = (unsigned)u9gl_real.GetError();
+        g_readN = n; g_readX0 = x0; g_readX1 = x1; g_readY0 = y0; g_readY1 = y1;
+        free(px);
+    }
+    InterlockedExchange(&g_readState, 2);
+}
+
+static void refl_log_read(void)
+{
+    if (g_readState != 2) return;
+    if (g_readN >= 0)
+        u9log_line("GLREFL target: %d of %d pixels drawn, x %d..%d, y %d..%d (0 the bottom); GL error 0x%04X", g_readN,
+                   g_readW * g_readH, g_readX0, g_readX1, g_readY0, g_readY1, g_readErr);
+    InterlockedExchange(&g_readState, 0);
+}
 static const char *g_why = "not run yet";
 
 static const char *const k_vs =
@@ -159,9 +205,7 @@ void u9reflect_init(void)
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    if (p >= -1 && p <= 3) return NULL;
-    return (void *)p;
+    return u9gl_getproc(name);
 }
 
 static void fail(const char *why)
@@ -323,16 +367,7 @@ static int make_targets(int w, int h)
 
 static int world_of(const U9FrameView *v, const float *f, float out[3])
 {
-    float q = f[6], w, cs[3];
-    int k;
-    if (q == 0.0f) return 0;
-    w = 1.0f / q;
-    cs[0] = (f[0] - v->cx) * w / v->sx;
-    cs[1] = w;
-    cs[2] = (v->cy - f[1]) * w / v->sy;
-    for (k = 0; k < 3; k++)
-        out[k] = v->m[k * 4] * cs[0] + v->m[k * 4 + 1] * cs[1] + v->m[k * 4 + 2] * cs[2] + v->m[k * 4 + 3];
-    return 1;
+    return u9_world_of(v, f, out);
 }
 
 static int on_screen(const U9FrameView *v, const float p[3])
@@ -685,6 +720,7 @@ unsigned u9reflect_build(const U9FrameView *v, int w, int h, int scale)
         if (c.file) update(v, c.reach2, now);
     }
     from_memory(v);
+    refl_log_read();
     g_logNow = now - g_logAt >= 5000u;
     if (g_logNow) {
         int i, front = 0, inside = 0;
@@ -739,10 +775,7 @@ unsigned u9reflect_build(const U9FrameView *v, int w, int h, int scale)
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClearDepth(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    if (g_logNow) {
-        int k;
-        for (k = 0; k < 16 && glGetError() != GL_NO_ERROR; k++) {}
-    }
+    if (g_logNow) u9q_call(refl_clear_errors, 0);
     if (g_vN) {
         fUseProgram(g_prog);
         fUniform4f(uProj, v->sx, v->sy, v->cx, v->cy);
@@ -773,26 +806,10 @@ unsigned u9reflect_build(const U9FrameView *v, int w, int h, int scale)
         glBindTexture(GL_TEXTURE_2D, 0);
         fUseProgram(0);
     }
-    if (g_logNow) {
-        unsigned char *px = (unsigned char *)malloc((size_t)rw * (size_t)rh * 4);
-        if (px) {
-            int x, y, n = 0, x0 = rw, y0 = rh, x1 = -1, y1 = -1;
-            GLenum err;
-            glReadPixels(0, 0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
-            for (y = 0; y < rh; y++)
-                for (x = 0; x < rw; x++)
-                    if (px[((size_t)y * (size_t)rw + (size_t)x) * 4 + 3]) {
-                        n++;
-                        if (x < x0) x0 = x;
-                        if (x > x1) x1 = x;
-                        if (y < y0) y0 = y;
-                        if (y > y1) y1 = y;
-                    }
-            err = glGetError();
-            u9log_line("GLREFL target: %d of %d pixels drawn, x %d..%d, y %d..%d (0 the bottom); GL error 0x%04X", n,
-                       rw * rh, x0, x1, y0, y1, (unsigned)err);
-            free(px);
-        }
+    if (g_logNow && !g_readState) {
+        g_readW = rw; g_readH = rh;
+        g_readState = 1;
+        u9q_call(refl_read_target, 0);
     }
     fBindFramebuffer(GL_FRAMEBUFFER, 0);
     glPopClientAttrib();

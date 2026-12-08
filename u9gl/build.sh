@@ -19,6 +19,7 @@ GEN="$OUT/gen"
 mkdir -p "$OUT" "$GEN"
 
 CFLAGS="-m32 -O2 -Wall -Wextra -Wno-unused-parameter -std=gnu99 -static-libgcc -Iinclude -I. -I$GEN"
+CFLAGS="$CFLAGS -mfpmath=${U9_FPMATH:-sse}"
 
 if [ -f ../include/u9renderer.h ]; then
     if ! cmp -s ../include/u9renderer.h include/u9renderer.h; then
@@ -32,8 +33,9 @@ fi
 PY="$(command -v python || command -v python3 || command -v py)"
 if [ -n "$PY" ]; then
     "$PY" ../tools/check_ini_keys.py || exit 1
+    "$PY" ../tools/check_gl_calls.py || exit 1
 else
-    echo "WARNING: no python - the ini key check did not run" >&2
+    echo "WARNING: no python - the ini key and ui units checks did not run" >&2
 fi
 
 echo "toolchain:$("$GCC" -dumpmachine) $("$GCC" -dumpversion)"
@@ -96,7 +98,9 @@ U9LOG_SRC="
     src/fix/pathprobe.c
     src/fix/bagprobe.c
     src/fix/birdprobe.c
+    src/fix/soundcheck.c
     src/fix/doorfix.c
+    src/fix/leverfix.c
     src/fix/portalfix.c
     src/fix/shrinewatch.c
     src/fix/lightwatch.c
@@ -118,6 +122,7 @@ U9LOG_SRC="
     src/fix/meshstat.c
     src/fix/spellguard.c
     src/fix/clockfix.c
+    src/fix/ftolfix.c
     src/fix/gold.c
     src/fix/avatarname.c
     src/fix/newgame.c
@@ -130,6 +135,8 @@ U9LOG_SRC="
     src/gl/shadowcost.c
     src/gl/console.c
     src/gl/selfsample.c
+    src/gl/bench.c
+    src/gl/daytime.c
     src/gl/snapmode.c
     src/gl/npcscale.c
     src/gl/npccmd.c
@@ -139,6 +146,8 @@ U9LOG_SRC="
     src/gl/keys.c
     src/gl/glslots.c
     src/gl/glraster.c
+    src/gl/glapi.c
+    src/gl/glqueue.c
     src/gl/glwbuffer.c
     src/gl/glpost.c
     src/gl/glwaterzones.c

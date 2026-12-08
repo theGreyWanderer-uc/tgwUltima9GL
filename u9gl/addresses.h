@@ -304,6 +304,15 @@
 #define U9_SKY_MOON_MAP          0x20u
 #define U9_SKY_SUN_DIR           0x28u
 #define U9_SKY_STORM             0x6Cu
+#define U9_SKY_WEATHER_LEVEL     0x48u
+#define U9_SKY_STORM_LEFT        0x4Cu
+#define U9_SKY_STORM_STRENGTH    0x74u
+#define U9_SKY_FOG_SCALE         0x7Cu
+#define U9_SKY_STORM_RATE        0x80u
+#define U9_SKY_FOG_RATE          0x84u
+#define U9_SKY_FOG_DENSITY       0x94u
+#define U9_SKY_REDO              0x430Cu
+#define U9_SKY_LAST_CLOCK        0x50u
 
 #define U9_SKY_MOON_INDEX_A      0x40u
 #define U9_SKY_MOON_INDEX_B      0x42u

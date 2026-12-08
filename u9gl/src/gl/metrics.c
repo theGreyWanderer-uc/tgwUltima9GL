@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include <stdio.h>
 #include <string.h>
 #include "metrics.h"
@@ -390,6 +390,8 @@ static void draw_text(float x, float y, const char *s)
     glListBase((GLuint)(g_fontBase - 32));
     glCallLists((GLsizei)strlen(s), GL_UNSIGNED_BYTE, s);
 }
+
+int u9metrics_overlay_page(void) { return g_overlay; }
 
 void u9metrics_toggle_poll(void)
 {

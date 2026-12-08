@@ -13,6 +13,7 @@ void u9log_line(const char *fmt, ...);
 
 #define DOOR_OPEN_BIT      0x20000u
 #define DOOR_REVERSE_BIT   0x4000u
+#define DOOR_LOCKED_BIT    0x8000u
 #define DOOR_ACTIVE_BIT    0x10u
 #define DOOR_FIXED_BIT     0x01u
 #define PROC_STATE         0x168u
@@ -74,17 +75,24 @@ static uintptr_t door_object(uint32_t handle)
     return (slot && readable4(slot + 0x14)) ? slot : 0;
 }
 
+#define QUAT_TO_ANGLES     0x00500C80u
+typedef void (U9CALL *QuatAnglesFn)(const float *q, float *yaw, float *a, float *b);
+
 static double door_z_angle(uintptr_t obj, int q[4])
 {
     const int16_t *s = (const int16_t *)(obj + 0x0C);
-    double z, w, a;
+    float f[4], yaw = 0.0f, u = 0.0f, v = 0.0f;
+    double d;
     q[0] = s[0]; q[1] = s[1]; q[2] = s[2]; q[3] = s[3];
-    z = q[2] / 32768.0;
-    w = (q[3] == -32768 && !q[0] && !q[1] && !q[2]) ? 1.0 : q[3] / 32768.0;
-    a = -2.0 * atan2(z, w) * (180.0 / 3.14159265358979);
-    while (a < 0.0)    a += 360.0;
-    while (a >= 360.0) a -= 360.0;
-    return a;
+    f[0] = (q[3] == -32768 && !q[0] && !q[1] && !q[2]) ? 1.0f : q[3] / 32768.0f;
+    f[1] = q[0] / 32768.0f;
+    f[2] = q[1] / 32768.0f;
+    f[3] = q[2] / 32768.0f;
+    ((QuatAnglesFn)QUAT_TO_ANGLES)(f, &yaw, &u, &v);
+    d = yaw * (180.0 / 3.14159265358979);
+    while (d < 0.0)    d += 360.0;
+    while (d >= 360.0) d -= 360.0;
+    return d;
 }
 
 static double door_closed_angle_at(uint32_t *handleAddr)
@@ -146,6 +154,33 @@ static double angle_gap(double a, double b)
     return d > 180.0 ? 360.0 - d : d;
 }
 
+static void door_angles_line(const char *when, uintptr_t obj, uint32_t handle, double closed)
+{
+    struct { int32_t x, y; int16_t z, pad; } pos = { 0, 0, 0, 0 };
+    int      q[4];
+    double   ang, x, y;
+    unsigned flags;
+
+    if (!g_on || !obj || g_lines >= MAX_LINES) return;
+    flags = rd32(obj + 0x14);
+    ang = door_z_angle(obj, q);
+    x = q[0] / 32768.0;
+    y = q[1] / 32768.0;
+    ((WorldPosFn)OBJECT_WORLD_POSITION)(obj, &pos);
+    g_lines++;
+    u9log_line("DOOR angles %s handle %u type %u at %d,%d,%d flags %08X %s%s%s axis %d"
+               " | angle %.1f closed %s%.1f gap %.1f, a close turns %.1f | up %.2f quat %d,%d,%d,%d",
+               when, (unsigned)handle, (unsigned)*(const uint16_t *)(obj + 0x0A),
+               (int)pos.x, (int)pos.y, (int)pos.z, flags,
+               (flags & DOOR_OPEN_BIT) ? "OPEN" : "shut",
+               (flags & DOOR_LOCKED_BIT) ? " LOCKED" : "",
+               (flags & DOOR_REVERSE_BIT) ? " rev" : "", door_axis_code(obj),
+               ang, closed < 0 ? "unset " : "", closed < 0 ? 0.0 : closed,
+               closed < 0 ? -1.0 : angle_gap(ang, closed),
+               closed < 0 ? -1.0 : close_swing(obj, ang, closed),
+               1.0 - 2.0 * (x * x + y * y), q[0], q[1], q[2], q[3]);
+}
+
 static void door_line(const char *kind, const char *when, void *proc, unsigned flagsBefore)
 {
     uint32_t  handle = rd32((uintptr_t)proc + PROC_DOOR_HANDLE);
@@ -183,6 +218,8 @@ static void U9CALL h_open(void *self)
     if (obj) before = rd32(obj + 0x14);
     o_open(self);
     if (state < 3) door_line("open ", "post", self, before);
+    if (g_on && obj && state == 3)
+        door_angles_line("open-end", obj, handle, door_closed_angle_at(&handle));
     if (g_portal && obj && state >= 2)
         u9portal_door_note(obj, (unsigned)handle, state == 2 ? "open-start" : "open-end");
 }
@@ -204,6 +241,7 @@ static void U9CALL h_close(void *self)
     if (state == 1 && obj) {
         int q[4];
         double ang = door_z_angle(obj, q), closed = door_closed_angle(self);
+        door_angles_line("close-end", obj, handle, closed);
         if (closed >= 0.0 && angle_gap(ang, closed) > AJAR_DEG) {
             double swing = close_swing(obj, ang, closed);
             int keep = g_fix && swing >= 0.0 && swing <= MAX_CLOSE_SWING;
@@ -302,6 +340,8 @@ static void U9CALL h_use(void *uc)
 {
     uint32_t  handle = rd32((uintptr_t)uc);
     uintptr_t obj = door_object(handle);
+    if (g_on && obj)
+        door_angles_line("use", obj, handle, door_closed_angle_at((uint32_t *)uc));
     if (g_fix && obj && (rd32(obj + 0x14) & DOOR_OPEN_BIT) && !door_busy(obj)) {
         int q[4];
         double ang = door_z_angle(obj, q), closed = door_closed_angle_at((uint32_t *)uc);
@@ -372,7 +412,7 @@ void u9door_install(void)
     o_close  = (StepFn)u9patch_install(&specClose, (void *)h_close);
     o_driver = (DriverFn)u9patch_install(&specDriver, (void *)h_driver);
     if (g_on || g_portal) o_open = (StepFn)u9patch_install(&specOpen, (void *)h_open);
-    if (g_fix) o_use = (UseFn)u9patch_install(&specUse, (void *)h_use);
+    if (g_fix || g_on) o_use = (UseFn)u9patch_install(&specUse, (void *)h_use);
     if (g_fix && (!o_close || !o_driver || !o_use))
         u9log_line("I-16 door fix INCOMPLETE: close step %s, driver %s, use %s",
                    o_close ? "hooked" : "REFUSED", o_driver ? "hooked" : "REFUSED",
@@ -383,7 +423,8 @@ void u9door_install(void)
     if (g_on)
         u9log_line("DOOR watch: close step %s, open step %s, driver %s; a line per step with"
                    " state, OPEN bit, angle and the stored closed angle, AJAR when a close ends"
-                   " away from closed, and a drive line naming who asked (use or OTHER)",
+                   " away from closed, a drive line naming who asked (use or OTHER), and an"
+                   " angles line per use, open end and close end",
                    o_close ? "hooked" : "REFUSED", o_open ? "hooked" : "REFUSED",
                    o_driver ? "hooked" : "REFUSED");
 }

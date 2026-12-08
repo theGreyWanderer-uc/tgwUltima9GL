@@ -78,6 +78,17 @@
                                           DisplayMemberPath="Label"
                                           Visibility="{Binding HasChoices, Converter={StaticResource BoolToVisibility}}" />
 
+                                <StackPanel VerticalAlignment="Center"
+                                            Visibility="{Binding IsSlider, Converter={StaticResource BoolToVisibility}}">
+                                    <Slider Minimum="{Binding SliderMin}" Maximum="{Binding SliderMax}"
+                                            Value="{Binding SliderValue}" IsSnapToTickEnabled="True" TickFrequency="1"
+                                            SmallChange="1" LargeChange="16" />
+                                    <DockPanel Margin="0,4,0,0">
+                                        <Button DockPanel.Dock="Right" Content="Default" Command="{Binding SliderDefaultCommand}" Padding="10,2" />
+                                        <TextBlock Text="{Binding SliderText}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                </StackPanel>
+
                                 <StackPanel VerticalAlignment="Center" HorizontalAlignment="Right"
                                             Visibility="{Binding IsSingle, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock Text="{Binding SingleValueText}" FontWeight="SemiBold" HorizontalAlignment="Right" />

@@ -44,6 +44,7 @@ void u9metrics_buffer_destroyed(unsigned bytes);
 void u9metrics_frame_end(void);
 
 void u9metrics_overlay(int surfW, int surfH);
+int  u9metrics_overlay_page(void);
 
 void u9metrics_text(float x, float y, const char *s);
 int  u9metrics_text_ready(void);

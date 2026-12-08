@@ -22,6 +22,7 @@ void u9fx_report(void);
 #define U9FX_LIGHTS       24
 #define U9TYPE_FIRE_LIGHT (-44)
 #define U9LIGHT_SOFT      0x80000000u
+#define U9LIGHT_NOSHADOW  0x40000000u
 int  u9fx_fire_lights(U9LightSnap *all, int n, int cap, const U9FrameView *v, int dungeon);
 
 #define U9FX_RUNE_LIGHTS  16

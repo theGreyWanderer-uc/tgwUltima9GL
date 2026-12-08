@@ -224,6 +224,16 @@ static const SymRow TABLE[U9SYM_COUNT] = {
         { 0x0063B8E0u, "Door_Use entry, MOV EAX,FS:[0]: thiscall on the usecode object (handle +0), RET; event 3 of door types 1096-1098" },
     [U9SYM_DOOR_DRIVER] =
         { 0x0063BD30u, "door driver entry, PUSH -1 / PUSH 0x00736539: thiscall on the usecode object (handle +0, mode +0x0C), RET" },
+    [U9SYM_LEVER_STEP_SLOT] =
+        { 0x00755324u, "LeverAnimationProcess vtable 0x00755320 slot 1 (+0x04): lever step 0x00632940, thiscall, RET" },
+    [U9SYM_LEVER_USE] =
+        { 0x00632B70u, "lever use entry, PUSH -1 / PUSH 0x00735D5A: thiscall on the usecode object (handle +0, mode +0x0C), RET; starts a LeverAnimationProcess" },
+    [U9SYM_LEVER_READBACK_CALL] =
+        { 0x006329DDu, "lever step 0x00632940: CALL __ftol 0x00710E40, cur = (int)(2*acos(w)*57.29578), the angle read back from the model" },
+    [U9SYM_LEVER_STEP_DOWN_CALL] =
+        { 0x00632A0Fu, "lever step 0x00632940: CALL __ftol 0x00710E40, step = (int)(frame_ms*0.2), towards 0" },
+    [U9SYM_LEVER_STEP_UP_CALL] =
+        { 0x00632A4Eu, "lever step 0x00632940: CALL __ftol 0x00710E40, step = (int)(frame_ms*-0.2), towards 60" },
     [U9SYM_SPACES_ASSIGN_OBJECT] =
         { 0x0053C5B0u, "Spaces_AssignObject entry, PUSH ECX / PUSH EBX / PUSH EBP / MOV EBP,[ESP+0x10]: thiscall on the space manager (scene record, world object), RET 8; doors re-test their portals here" },
     [U9SYM_SPACES_RESET_PORTALS] =
@@ -236,6 +246,14 @@ static const SymRow TABLE[U9SYM_COUNT] = {
         { 0x004D7D50u, "LightSys_MarkAllDirty entry: thiscall on the light system 0x008515F0 (force, flags), RET 8; force clears each element's last-lit stamp, so every object in the active area is relit; the engine calls it (1, 0) at 0x0049E7A4 and 0x004A0075" },
     [U9SYM_CREATURE_SOUND] =
         { 0x0043FD30u, "Creature_Sound entry, MOV EAX,[ESP+4] / PUSH 0: thiscall (category), RET 4; calls Sound_PlayForObject" },
+    [U9SYM_SNDSET_INIT] =
+        { 0x00531820u, "SndSet_Init entry, MOV EAX,ECX / XOR ECX,ECX / MOV [EAX+8],0x00741B4C: thiscall, RET, returns this; an empty 0x14-byte sound set" },
+    [U9SYM_SNDSET_CLEAR] =
+        { 0x00531840u, "SndSet_Clear entry, PUSH -1 / PUSH 0x0072FB7B: thiscall, RET; frees a sound set's contents, the caller frees the set" },
+    [U9SYM_SOUND_UPDATE_OBJECTS] =
+        { 0x00536170u, "Sound_UpdateObjects entry, SUB ESP,0x44 / PUSH EBX / PUSH EBP: thiscall on g_Sound, RET; once a frame from 0x005351E9, walks the object sound entries at g_Sound+0x78" },
+    [U9SYM_SOUND_PLAY_ONCE] =
+        { 0x00537F10u, "Sound_PlayOnce entry, PUSH -1 / PUSH 0x0072FEC3: thiscall on g_Sound (handle, 3 more), RET 0x10; replaces the entry's one-shot sound set at +0x14; 9 callers, Sound_PlayForObject one" },
     [U9SYM_FLYER_REFUSED] =
         { 0x00493F40u, "Flyer slot 49 (+0xC4), MOV EAX,[ECX+0x228]: thiscall (a, b), RET 8; sets flag 0x4, the blocked report" },
     [U9SYM_GRID_FLOOR_CALL] =
@@ -673,6 +691,32 @@ static const SymRow TABLE[U9SYM_COUNT] = {
         { 0x00616083u, "SpokenLine_Create: CALL Text_EntryLength (E8 48 F8 F2 FF), fastcall(index, &length) - the entry's UTF-16 length, NUL included; its only caller" },
     [U9SYM_SPOKENLINE_READ_ENTRY_CALL] =
         { 0x006160B1u, "SpokenLine_Create: CALL Text_ReadEntry (E8 7A F8 F2 FF), fastcall(index, buffer of length*2 bytes) - its only caller" },
+    [U9SYM_WIDGET_HITTEST] =
+        { 0x005C4890u, "Widget_HitTest, PUSH EBX / PUSH EBP / PUSH ESI / MOV ESI,[ESP+0x30] (53 55 56 8B 74 24 30): thiscall (widget, 32-byte event by value, exclude widget, exclude kind), RET 0x28; reads only - called" },
+    [U9SYM_WIDGET_CONTAINS] =
+        { 0x005C4D10u, "Widget_Contains entry, MOV EAX,[ESP+4] / ADD ECX,0x2C (8B 44 24 04 83 C1 2C): thiscall (widget, event*), RET 4; PtInRect - both hit tests and both collide slots ask it" },
+    [U9SYM_INPUT_HELD_KEYS_CALL] =
+        { 0x005C3E16u, "Input_WindowHandler: CALL Input_ReadHeldKeys 0x005C3A40 (E8 25 FC FF FF), fastcall(event) - just before the event is queued" },
+    [U9SYM_INPUT_POP_CALL_A] =
+        { 0x005C38F7u, "Input_DispatchQueue: CALL Input_PopEvent 0x005C3970 (E8 74 00 00 00), fastcall(manager), AL = 1 when one was popped into [manager+0x14]" },
+    [U9SYM_INPUT_POP_CALL_B] =
+        { 0x005C395Au, "Input_DispatchQueue: CALL Input_PopEvent (E8 11 00 00 00), at the loop's end" },
+    [U9SYM_ICON_DROP_IN_WORLD_CALL] =
+        { 0x005CD640u, "ItemIcon_OnMouse: CALL ItemIcon_DropInWorld 0x005CE2A0 (E8 5B 0C 00 00), thiscall(icon, event*), RET 4 - the only caller" },
+    [U9SYM_ROTATION_TO_MATRIX] =
+        { 0x00501250u, "quaternion to 3x4 matrix, MOV EAX,[ESP+4] / PUSH EAX / CALL 0x00500FF0 (8B 44 24 04 50 E8 96): thiscall(quaternion, matrix out), RET 4 - called" },
+    [U9SYM_UI_LAYERS] =
+        { 0x00991938u, "pointer to the interface's layers: two lists (heads +0x04, +0x10) of 0x51C-byte nodes, drawn by 0x00508ED0 - read" },
+    [U9SYM_CAMERA_ADD_YAW] =
+        { 0x0055F740u, "Camera_AddYaw: thiscall(camera [[0x00850228]+0xBC], float delta), RET 4; +0x140 += delta, orientation rebuilt - called (mouse-x does it)" },
+    [U9SYM_CAMERA_SET_PITCH] =
+        { 0x0055F7A0u, "Camera_SetPitch: thiscall(camera, float pitch), RET 4; +0x144 = pitch, orientation rebuilt - called" },
+    [U9SYM_AVATARCONTROL_SET_HEADING] =
+        { 0x005B1560u, "AvatarControl_SetHeading: thiscall([0x0131F668], float yaw, int flag), RET 8; camera manager +0x44 - called" },
+    [U9SYM_AVATARCONTROL_SET_PITCH] =
+        { 0x005B15D0u, "AvatarControl_SetPitch: thiscall([0x0131F668], float pitch), RET 4; camera manager +0x4C - called" },
+    [U9SYM_TEXT_START] =
+        { 0x00401000u, "u9.exe .text start (VA 0x1000, size 0x33EA3A) - fix_ftol_sse3's sites are offsets from it (ftolsites.inc)" },
 };
 
 static uintptr_t RUNTIME[U9SYM_COUNT];

@@ -2,6 +2,36 @@
 
 What changed in each release, for players. Settings named here are in the U9GL launcher.
 
+## 0.6.5 (2026-12-08)
+
+- **Faster.** In busy places such as Lord British's castle, the church and Britain, the game
+  runs about 60% faster than in 0.6.4. Much of it comes from DarkVamp76's work: the picture is
+  now handed to the graphics card on a second thread ("Render thread" on the Game page), and the
+  game's own number conversions use a quicker instruction.
+- **A slow first start, now and then.** The first time you start the game after installing
+  0.6.5, the screen can stay black for up to 15 seconds or so right after the game window
+  opens, while the graphics driver builds U9GL's lighting shader. It is not a hang: wait and the
+  game carries on. The driver keeps what it built, so later starts are quick, until a U9GL update
+  changes the lighting again or you update your graphics driver; the next start is slow once.
+- **The interface keeps its shape on wide screens** (contributed by DarkVamp76). The belt and
+  bars stay 4:3 and centred, and the bag and inventory keep their shape and can be dragged to any
+  edge. Off by default: "Interface on wide screens" on the Display page, set to "Keep shape".
+- **Ultrawide resolutions in the launcher**: 21:9 and 32:9 sizes, each size marked with its
+  shape, and your monitor's own size first.
+- **Smoother lamp light on rock and other faceted surfaces**, with two new sliders on the
+  Graphics page. The sun's smoothing and edge are sliders too, a little smoother by default.
+- **The Avatar's shadow from his own lantern or torch** is now his whole figure, soft and faint,
+  instead of an arm thrown up the wall. A switch on the Graphics page turns it off.
+- **Fixed: levers needed several uses on a fast machine** (reported and fixed by DarkVamp76).
+- **Fixed: an upside-down door in Despise would not open again** (reported by DarkVamp76).
+- **Fixed: a hitch every five seconds or so**, and stutter on the Fire plane.
+- **Fixed: lamp shadows stalled every fourth frame in Britain town.**
+- **Fixed: rooms with wall torches far too bright, rooms going dark or lit depending on where
+  you stood, and a shadow left behind when a wall fountain vanished** (seen in Despise).
+- **Fixed: a black line down some wall corners beside an opening.**
+- **Fixed: the shadows of the museum's lamp posts and the lighthouse lamp changed as the camera
+  turned.** Their light no longer casts shadows.
+
 ## 0.6.4 (2026-11-30)
 
 - **Sun shadow options updated.**

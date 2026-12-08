@@ -5,6 +5,7 @@
 #include "../common/lifecycle.h"
 #include "../injection/config.h"
 #include "glbackground.h"
+#include "bench.h"
 
 void u9log_line(const char *fmt, ...);
 
@@ -27,7 +28,7 @@ static int      g_wasInFront = 1;
 static int read_ok(uintptr_t p)
 {
     MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery((LPCVOID)p, &mbi, sizeof mbi)) return 0;
+    if (!u9bench_vq(U9B_VQ_BACKGROUND, (LPCVOID)p, &mbi)) return 0;
     if (mbi.State != MEM_COMMIT) return 0;
     if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
     return (uintptr_t)mbi.BaseAddress + mbi.RegionSize >= p + 4;
