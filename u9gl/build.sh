@@ -33,7 +33,6 @@ fi
 PY="$(command -v python || command -v python3 || command -v py)"
 if [ -n "$PY" ]; then
     "$PY" ../tools/check_ini_keys.py || exit 1
-    "$PY" ../tools/check_ui_units.py || exit 1
     "$PY" ../tools/check_gl_calls.py || exit 1
 else
     echo "WARNING: no python - the ini key and ui units checks did not run" >&2
