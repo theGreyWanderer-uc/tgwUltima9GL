@@ -5,10 +5,10 @@ using U9GL.Core.Settings;
 
 namespace U9GL.Launcher.ViewModels;
 
-public sealed class ChoiceViewModel(SettingChoice choice)
+public sealed class ChoiceViewModel(SettingChoice choice, string? label = null)
 {
     public SettingChoice Choice { get; } = choice;
-    public string Label => Choice.Label;
+    public string Label => label ?? Choice.Label;
     public string Note => Choice.Note;
     public LedgerStatus Status => Choice.Status;
     public bool IsVerified => Choice.Status is LedgerStatus.Works or LedgerStatus.Partial;
@@ -51,15 +51,28 @@ public sealed class SettingViewModel : ObservableObject
     {
         Definition = definition;
         _changed = changed;
-        Choices = definition.Choices
+        var choices = definition.Choices
             .Where(c => c.Status != LedgerStatus.Broken)
             .Select(c => new ChoiceViewModel(c))
             .ToList();
+        Choices = definition.Id == "resolution" ? MonitorFirst(choices, ScreenShape.MainMonitor()) : choices;
         PageChoices = Choices.Where(c => c.IsVerified).ToList();
         CustomValues = new ObservableCollection<CustomValueViewModel>(definition.Keys.Select(k => new CustomValueViewModel(k)));
         ApplyCustomCommand = new RelayCommand(ApplyCustom, () => AllowsCustom);
         TurnOnCommand = new RelayCommand(() => Selected = Choices.FirstOrDefault(c => c.Label == Definition.DefaultLabel));
         UseVerifiedCommand = new RelayCommand(() => Selected = PageChoices.FirstOrDefault(), () => CanUseVerified);
+    }
+
+    private static List<ChoiceViewModel> MonitorFirst(List<ChoiceViewModel> choices, (int Width, int Height)? monitor)
+    {
+        if (monitor is not { } m) return choices;
+        string w = m.Width.ToString(), h = m.Height.ToString();
+        var own = choices.FirstOrDefault(c =>
+            c.Choice.Values.GetValueOrDefault("GameScreenWidth") == w && c.Choice.Values.GetValueOrDefault("GameScreenHeight") == h);
+        var choice = own?.Choice ?? SettingsCatalog.ResolutionChoice(m.Width, m.Height);
+        if (own != null) choices.Remove(own);
+        choices.Insert(0, new ChoiceViewModel(choice, $"{choice.Label}, your monitor"));
+        return choices;
     }
 
     public SettingDefinition Definition { get; }
@@ -69,7 +82,7 @@ public sealed class SettingViewModel : ObservableObject
     public IReadOnlyList<ChoiceViewModel> PageChoices { get; }
     public ObservableCollection<CustomValueViewModel> CustomValues { get; }
     public bool AllowsCustom => Definition.CustomStatus != null;
-    public bool PageAllowsCustom => Definition.CustomStatus is LedgerStatus.Works or LedgerStatus.Partial;
+    public bool PageAllowsCustom => !IsSlider && Definition.CustomStatus is LedgerStatus.Works or LedgerStatus.Partial;
     public ICommand ApplyCustomCommand { get; }
     public string CustomButtonText => CustomValues.Count == 1 ? "Use this" : "Use these";
     public string CustomPrompt => U9GL.Core.Settings.CustomValues.Prompt(Definition.Keys[0].Key);
@@ -93,9 +106,41 @@ public sealed class SettingViewModel : ObservableObject
         set { if (value != null) Selected = value; }
     }
 
-    public bool HasChoices => PageChoices.Count > 1;
+    public bool HasChoices => !IsSlider && PageChoices.Count > 1;
 
-    public bool IsSingle => PageChoices.Count == 1;
+    public bool IsSingle => !IsSlider && PageChoices.Count == 1;
+
+    public bool IsSlider => Definition.Range != null && Definition.CustomStatus is LedgerStatus.Works or LedgerStatus.Partial;
+    public double SliderMin => Definition.Range?.Min ?? 0;
+    public double SliderMax => Definition.Range?.Max ?? 0;
+
+    public double SliderValue
+    {
+        get
+        {
+            string key = Definition.Keys[0].Key;
+            return int.TryParse(Pending(key), out int v) && v >= SliderMin && v <= SliderMax
+                ? v : int.Parse(Definition.Default.Values[key]);
+        }
+        set
+        {
+            if (!IsSlider) return;
+            int v = (int)Math.Round(Math.Clamp(value, SliderMin, SliderMax));
+            string key = Definition.Keys[0].Key, text = v.ToString();
+            if (Pending(key) == text) return;
+            var listed = Choices.FirstOrDefault(c => c.Choice.Values.GetValueOrDefault(key) == text);
+            if (listed != null) { Selected = listed; return; }
+            _selected = null;
+            _custom = new Dictionary<string, string> { [key] = text };
+            Changed();
+        }
+    }
+
+    public string SliderText =>
+        IsSlider ? $"{SliderValue:0}{(Definition.Range!.Unit == "%" ? "%" : " " + Definition.Range.Unit)}"
+                   + (SliderValue.ToString() == Definition.Default.Values[Definition.Keys[0].Key] ? " (default)" : "") : "";
+
+    public ICommand SliderDefaultCommand => new RelayCommand(() => SliderValue = int.Parse(Definition.Default.Values[Definition.Keys[0].Key]));
 
     public string SingleValueText => IsSingle ? PageChoices[0].Label : "";
 
@@ -134,6 +179,7 @@ public sealed class SettingViewModel : ObservableObject
     {
         get
         {
+            if (IsSlider) return "";
             if (PageAllowsCustom && _custom != null)
                 return $"A custom value: {PendingText}.";
             if (PageAllowsCustom && _selected == null && _current is { IsSet: true })
@@ -193,7 +239,12 @@ public sealed class SettingViewModel : ObservableObject
         _current = current;
         _custom = null;
         _customError = "";
-        _selected = current.Choice == null ? null : Choices.FirstOrDefault(c => c.Choice == current.Choice);
+        _selected = current.Choice != null
+            ? Choices.FirstOrDefault(c => c.Choice == current.Choice)
+            : current.IsSet
+                ? Choices.FirstOrDefault(c => !Definition.Choices.Contains(c.Choice) &&
+                                              c.Choice.Values.All(p => current.Values.GetValueOrDefault(p.Key) == p.Value))
+                : null;
         foreach (var box in CustomValues)
             box.Text = current.Values.GetValueOrDefault(box.Key.Key) ?? "";
         OnPropertyChanged(string.Empty);

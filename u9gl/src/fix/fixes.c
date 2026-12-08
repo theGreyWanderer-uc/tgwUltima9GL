@@ -10,11 +10,14 @@
 #include "../common/symbols.h"
 #include "../common/lifecycle.h"
 #include "fixmem.h"
+#include "../gl/bench.h"
 #include "fixes.h"
 #include "spellguard.h"
 #include "clockfix.h"
+#include "ftolfix.h"
 #include "flyerfix.h"
 #include "doorfix.h"
+#include "leverfix.h"
 #include "portalfix.h"
 #include "shrinewatch.h"
 #include "chasegrid.h"
@@ -2813,13 +2816,72 @@ static void f5_free_stubs(void)
     if (g_soundSrcStub) { VirtualFree(g_soundSrcStub, 0, MEM_RELEASE); g_soundSrcStub = 0; }
 }
 
-int      g_u9ReadCache = 8;
+int      g_u9ReadCache = 32;
 unsigned g_u9ReadCalls, g_u9ReadAsked;
+
+static int       g_imgState;
+static uintptr_t g_imgLo, g_imgHi;
+
+static void image_range(void)
+{
+    const unsigned char *base = (const unsigned char *)GetModuleHandleW(NULL);
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    const IMAGE_NT_HEADERS32 *nt;
+    MEMORY_BASIC_INFORMATION mbi;
+    uintptr_t at, hi;
+    g_imgState = -1;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (const IMAGE_NT_HEADERS32 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || !nt->OptionalHeader.SizeOfImage) return;
+    hi = (uintptr_t)base + nt->OptionalHeader.SizeOfImage;
+    for (at = (uintptr_t)base; at < hi; at = (uintptr_t)mbi.BaseAddress + mbi.RegionSize) {
+        g_u9ReadAsked++;
+        if (!u9bench_vq(U9B_VQ_READABLE4, (const void *)at, &mbi) || !mbi.RegionSize) return;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return;
+    }
+    g_imgLo = (uintptr_t)base;
+    g_imgHi = hi;
+    g_imgState = 1;
+    u9log_line("READABLE exe image %08X-%08X answered without asking Windows", (unsigned)g_imgLo, (unsigned)g_imgHi);
+}
+
+int u9_readable(uintptr_t p, unsigned n)
+{
+    static uintptr_t okBase[U9READ_SLOTS], okEnd[U9READ_SLOTS];
+    static DWORD okTick;
+    static unsigned okNext;
+    MEMORY_BASIC_INFORMATION mbi;
+    uintptr_t end = p + n;
+    DWORD tick;
+    int i, k = g_u9ReadCache;
+
+    if (p < 0x10000u || end < p) return 0;
+    if (k < 1) k = 1;
+    if (k > U9READ_SLOTS) k = U9READ_SLOTS;
+    g_u9ReadCalls++;
+    if (!g_imgState) image_range();
+    if (g_imgState > 0 && p >= g_imgLo && end <= g_imgHi) return 1;
+    tick = GetTickCount();
+    if (tick != okTick) {
+        okTick = tick;
+        for (i = 0; i < U9READ_SLOTS; i++) okEnd[i] = 0;
+    }
+    for (i = 0; i < k; i++)
+        if (p >= okBase[i] && end <= okEnd[i]) return 1;
+    g_u9ReadAsked++;
+    if (!u9bench_vq(U9B_VQ_READABLE4, (void *)p, &mbi)) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
+    i = (int)(okNext++ % (unsigned)k);
+    okBase[i] = (uintptr_t)mbi.BaseAddress;
+    okEnd[i]  = okBase[i] + mbi.RegionSize;
+    return end <= okEnd[i];
+}
 
 void u9fix_install(void)
 {
     QueryPerformanceFrequency(&g_qpf);
-    g_u9ReadCache = u9cfg_int("fix_read_cache", 8);
+    g_u9ReadCache = u9cfg_int("fix_read_cache", 32);
     if (g_u9ReadCache < 1) g_u9ReadCache = 1;
     if (g_u9ReadCache > U9READ_SLOTS) g_u9ReadCache = U9READ_SLOTS;
 
@@ -2832,6 +2894,7 @@ void u9fix_install(void)
     u9life_push("f5 stubs", f5_free_stubs);
 
     u9clock_install();
+    u9ftol_install();
 
     if (u9cfg_int("fix_actor_init", 1)) { init_install(); actor_create_install(); }
     else u9log_line("F-4 transient clear disabled by config");
@@ -2994,6 +3057,8 @@ void u9fix_install(void)
 
     u9door_install();
 
+    u9lever_install();
+
     u9portal_install();
 
     u9shrine_install();
@@ -3010,6 +3075,7 @@ void u9fix_report(void)
     u9log_line("cost:");
     u9flyer_report();
     u9door_report();
+    u9lever_report();
     u9portal_report();
     u9shrine_report();
     u9chase_report();

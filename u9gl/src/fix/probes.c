@@ -12,6 +12,7 @@
 #include "pathprobe.h"
 #include "bagprobe.h"
 #include "birdprobe.h"
+#include "soundcheck.h"
 #include "portalfix.h"
 #include "lightwatch.h"
 #include "flyerfix.h"
@@ -643,6 +644,7 @@ void u9probe_init(void)
     if (u9cfg_int("diag_bag_watch", 0)) u9bag_install();
     if (u9cfg_int("diag_bird_watch", 0) || u9cfg_int("diag_sound_watch", 0))
         u9bird_install();
+    u9sndchk_install();
     if (u9cfg_int("diag_npc_watch", 0)) u9npc_install();
     u9light_install();
     if (u9cfg_int("diag_travel_watch", 0)) u9travel_install();
@@ -703,6 +705,7 @@ void u9probe_report(void)
     u9path_report();
     u9bag_report();
     u9bird_report();
+    u9sndchk_report();
     u9light_report();
     u9npc_report();
     u9actor_report();

@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include <ctype.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -28,6 +28,8 @@
 #include "glunder.h"
 #include "glbeam.h"
 #include "glrays.h"
+#include "bench.h"
+#include "daytime.h"
 void u9gl_dump_after(unsigned seconds);
 #include "glpost.h"
 #include "../common/u9time.h"
@@ -251,6 +253,16 @@ static void travel(int map, float x, float y, float z, int hasZ)
     if (hasZ) out("going to map %d at %.0f,%.0f,%.0f", map, x, y, z);
     else      out("going to map %d at %.0f,%.0f, on the ground", map, x, y);
 }
+
+int u9console_travel(int map, float x, float y, float z)
+{
+    if (g_tp.proc || !current_manager() || !map_exists(map)) return 0;
+    travel(map, x, y, z, 1);
+    return g_tp.proc != 0;
+}
+int u9console_travel_busy(void) { return g_tp.proc != 0; }
+int u9console_is_open(void) { return g_open; }
+HWND u9console_game_window(void) { return g_wnd; }
 
 static int parse_coords(const char *s, float v[3])
 {
@@ -557,6 +569,8 @@ static void execute(char *line)
         out("list map [<text>]     the regions, yours highlighted; <text> filters by name");
         out("lights [<n>]          the n engine lights nearest the camera (8 by default)");
         out("sun                   the sun's direction, time and height, from the sky");
+        out("time [<hh:mm>|+/-<min>|hold [<hh:mm>]|free]  the time of day: show, set (same day), hold still, let run");
+        out("weather [calm]               the sky's storm and fog; calm = no storm, thinnest fog");
         out("moon [shadow ...]     the moons' phases and directions, and their shadows");
         out("fog [volume on|off]   the mist sheet as measured, and the volume fog in its place");
         out("water [on|off|margin|pad|forget]   is the camera under the water, and the water's height");
@@ -565,6 +579,7 @@ static void execute(char *line)
         out("halberd grip|back [x y z [rx ry rz]|reset]  the halberd in the hand (grip) or carried (back); redraw to see");
         out("dump [seconds]        a frame dump (as Ctrl+F9) that many seconds from now, 5 by default");
         out("sample [seconds]      a CPU sample (u9sample) that many seconds from now, 5 by default; a notice when done");
+        out("bench [mark|run|here|go|list|forget|stop ...]  the benchmark route and per-frame recording; bench help");
         out("post [check|grid|probe|off|on|night ...]  the post pass: status, copy check, world grid, centre position, night grade");
         out("post terrain [<units>]  how far the land keeps full detail (0 = the game's 3072); takes effect as you move");
         out("pool [on|off|replace on|off|march on|off|strength N]  the light pools");
@@ -612,15 +627,19 @@ static void execute(char *line)
         extern unsigned g_u9ReadCalls, g_u9ReadAsked;
         if (arg && *arg) {
             int n = atoi(arg);
-            g_u9ReadCache = n < 1 ? 1 : n > 8 ? 8 : n;
+            g_u9ReadCache = n < 1 ? 1 : n > 32 ? 32 : n;
             u9log_line("CONSOLE readable checks remember %d region(s) a tick", g_u9ReadCache);
         }
-        out("readable checks remember %d region(s) a tick (readcache 1-8; 1 as before); %u checks so far, %u asked Windows",
+        out("readable checks remember %d region(s) a tick (readcache 1-32); %u checks so far, %u asked Windows",
             g_u9ReadCache, g_u9ReadCalls, g_u9ReadAsked);
     } else if (!strcmp(cmd, "lights")) {
         u9light_command(arg, out);
     } else if (!strcmp(cmd, "sun")) {
         u9sun_command(arg, out);
+    } else if (!strcmp(cmd, "time")) {
+        u9daytime_command(arg, out);
+    } else if (!strcmp(cmd, "weather")) {
+        u9weather_command(arg, out);
     } else if (!strcmp(cmd, "moon")) {
         u9moon_command(arg, out);
     } else if (!strcmp(cmd, "fog")) {
@@ -644,6 +663,8 @@ static void execute(char *line)
         if (s < 1) s = 1;
         if (s > 120) s = 120;
         u9selfsample_after((unsigned)s, out);
+    } else if (!strcmp(cmd, "bench")) {
+        u9bench_command(arg, out);
     } else if (!strcmp(cmd, "post")) {
         u9glpost_command(arg, out);
     } else if (!strcmp(cmd, "pool")) {
@@ -678,6 +699,13 @@ static void execute(char *line)
     } else {
         out("unknown command '%s' - help lists them", cmd);
     }
+}
+
+void u9console_run(const char *line)
+{
+    char buf[IN_W];
+    snprintf(buf, sizeof buf, "%s", line);
+    execute(buf);
 }
 
 static DWORD g_keyTick;
@@ -738,7 +766,7 @@ static void paste(void)
 
 static void complete(void)
 {
-    static const char *const cmds[] = { "help", "keys", "pos", "opt", "get", "set", "unset", "tp", "tppos", "list", "lights", "sun", "moon", "fog", "water", "beam", "rays", "halberd", "dump", "post", "pool", "datum", "gate", "give", "newgame", "show", "clear", "quit" };
+    static const char *const cmds[] = { "help", "keys", "pos", "opt", "get", "set", "unset", "tp", "tppos", "list", "lights", "sun", "time", "weather", "moon", "fog", "water", "beam", "rays", "halberd", "dump", "sample", "bench", "post", "pool", "datum", "gate", "give", "newgame", "show", "clear", "quit" };
     static char names[2048];
     const char *pool[64], *cand[64];
     char words[2][IN_W], path[MAX_PATH], *p;

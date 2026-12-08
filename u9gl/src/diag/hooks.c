@@ -28,6 +28,7 @@ int u9cfg_int(const char *key, int def);
 #include "furniture.h"
 #include "../common/lifecycle.h"
 #include "diag.h"
+#include "../gl/bench.h"
 
 #define FIELD_U32(p, off)  (*(uint32_t *)((char *)(p) + (off)))
 #define FIELD_U8(p, off)   (*(uint8_t  *)((char *)(p) + (off)))
@@ -653,7 +654,7 @@ static int addr_readable(const void *p, unsigned bytes)
 {
     MEMORY_BASIC_INFORMATION mbi;
     if (!p) return 0;
-    if (!VirtualQuery(p, &mbi, sizeof mbi)) return 0;
+    if (!u9bench_vq(U9B_VQ_HOOKS, p, &mbi)) return 0;
     if (mbi.State != MEM_COMMIT) return 0;
     if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
     return ((const unsigned char *)p + bytes) <=
@@ -1060,86 +1061,94 @@ void u9area_occupancy(unsigned *cells, unsigned *worst, unsigned *total,
     if (cap)   *cap   = U9_AREA_SLOTS_USABLE;
 }
 
-static void log_address_space(void)
+#define CENSUS_STEP 128u
+typedef struct {
+    int active;
+    unsigned char *p;
+    SIZE_T committed, freeTotal, largestFree, reserved, img, mapped, priv;
+    struct { SIZE_T bytes; char name[64]; } top[6];
+} Census;
+static Census g_census;
+
+static void census_begin(void)
+{
+    SYSTEM_INFO si;
+    unsigned cc, up, du, pe, mb, ev;
+    u9gl_tex_stats(&cc, &up, &du, &pe, &mb, &ev);
+    u9log_line("GLTEXSTAT cache %u entries / %u MB, %u uploads, %u evictions, "
+               "%u duplicate-identity, %u pending", cc, mb, up, ev, du, pe);
+    if (g_census.active) return;
+    GetSystemInfo(&si);
+    memset(&g_census, 0, sizeof g_census);
+    g_census.p = (unsigned char *)si.lpMinimumApplicationAddress;
+    g_census.active = 1;
+}
+
+static void census_note_top(MEMORY_BASIC_INFORMATION *mbi)
+{
+    char nm[MAX_PATH];
+    const char *base = "(private)";
+    unsigned i2;
+    if (mbi->RegionSize <= g_census.top[5].bytes) return;
+    if (mbi->Type == MEM_IMAGE &&
+        GetModuleFileNameA((HMODULE)mbi->AllocationBase, nm, sizeof(nm))) {
+        const char *slash = nm, *q;
+        for (q = nm; *q; q++) if (*q == 92 || *q == '/') slash = q + 1;
+        base = slash;
+    } else if (mbi->Type == MEM_MAPPED) base = "(mapped file)";
+    g_census.top[5].bytes = mbi->RegionSize;
+    lstrcpynA(g_census.top[5].name, base, sizeof(g_census.top[5].name));
+    for (i2 = 5; i2 > 0 && g_census.top[i2].bytes > g_census.top[i2 - 1].bytes; i2--) {
+        SIZE_T tb = g_census.top[i2].bytes; char tn[64];
+        lstrcpynA(tn, g_census.top[i2].name, sizeof(tn));
+        g_census.top[i2].bytes = g_census.top[i2 - 1].bytes;
+        lstrcpynA(g_census.top[i2].name, g_census.top[i2 - 1].name, sizeof(g_census.top[i2].name));
+        g_census.top[i2 - 1].bytes = tb;
+        lstrcpynA(g_census.top[i2 - 1].name, tn, sizeof(g_census.top[i2 - 1].name));
+    }
+}
+
+static void census_step(void)
 {
     SYSTEM_INFO si;
     MEMORY_BASIC_INFORMATION mbi;
-    unsigned char *p;
-    SIZE_T committed = 0, freeTotal = 0, largestFree = 0, reserved = 0;
-
+    unsigned k, j, n;
+    int done = 0;
+    if (!g_census.active) return;
     GetSystemInfo(&si);
-    p = (unsigned char *)si.lpMinimumApplicationAddress;
-    while (p < (unsigned char *)si.lpMaximumApplicationAddress) {
-        if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
-        if (mbi.State == MEM_COMMIT) committed += mbi.RegionSize;
-        else if (mbi.State == MEM_RESERVE) reserved += mbi.RegionSize;
-        else if (mbi.State == MEM_FREE) {
-            freeTotal += mbi.RegionSize;
-            if (mbi.RegionSize > largestFree) largestFree = mbi.RegionSize;
+    for (k = 0; k < CENSUS_STEP; k++) {
+        if (g_census.p >= (unsigned char *)si.lpMaximumApplicationAddress ||
+            !VirtualQuery(g_census.p, &mbi, sizeof(mbi)) || mbi.RegionSize == 0) { done = 1; break; }
+        if (mbi.State == MEM_COMMIT) {
+            g_census.committed += mbi.RegionSize;
+            if      (mbi.Type == MEM_IMAGE)  g_census.img    += mbi.RegionSize;
+            else if (mbi.Type == MEM_MAPPED) g_census.mapped += mbi.RegionSize;
+            else                             g_census.priv   += mbi.RegionSize;
+            census_note_top(&mbi);
+        } else if (mbi.State == MEM_RESERVE) {
+            g_census.reserved += mbi.RegionSize;
+        } else if (mbi.State == MEM_FREE) {
+            g_census.freeTotal += mbi.RegionSize;
+            if (mbi.RegionSize > g_census.largestFree) g_census.largestFree = mbi.RegionSize;
         }
-        if (mbi.RegionSize == 0) break;
-        p += mbi.RegionSize;
+        g_census.p = (unsigned char *)mbi.BaseAddress + mbi.RegionSize;
+        if (g_census.p < (unsigned char *)mbi.BaseAddress) { done = 1; break; }
     }
-    {
-        unsigned cc, up, du, pe, mb, ev;
-        u9gl_tex_stats(&cc, &up, &du, &pe, &mb, &ev);
-        u9log_line("GLTEXSTAT cache %u entries / %u MB, %u uploads, %u evictions, "
-                   "%u duplicate-identity, %u pending", cc, mb, up, ev, du, pe);
-    }
+    if (!done) return;
+    g_census.active = 0;
     u9log_line("GLMEM committed %u MB, reserved %u MB, free %u MB, "
                "largest free block %u MB",
-               (unsigned)(committed / (1024u * 1024u)),
-               (unsigned)(reserved  / (1024u * 1024u)),
-               (unsigned)(freeTotal / (1024u * 1024u)),
-               (unsigned)(largestFree / (1024u * 1024u)));
-
-    {
-        SIZE_T img = 0, mapped = 0, priv = 0;
-        struct { SIZE_T bytes; char name[64]; } top[6];
-        unsigned n = 0, i2, j;
-        memset(top, 0, sizeof(top));
-
-        p = (unsigned char *)si.lpMinimumApplicationAddress;
-        while (p < (unsigned char *)si.lpMaximumApplicationAddress) {
-            if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
-            if (mbi.State == MEM_COMMIT) {
-                if      (mbi.Type == MEM_IMAGE)   img    += mbi.RegionSize;
-                else if (mbi.Type == MEM_MAPPED)  mapped += mbi.RegionSize;
-                else                              priv   += mbi.RegionSize;
-
-                if (mbi.RegionSize > top[5].bytes) {
-                    char nm[MAX_PATH]; const char *base = "(private)";
-                    if (mbi.Type == MEM_IMAGE &&
-                        GetModuleFileNameA((HMODULE)mbi.AllocationBase, nm, sizeof(nm))) {
-                        const char *slash = nm;
-                        const char *q;
-                        for (q = nm; *q; q++) if (*q == 92 || *q == '/') slash = q + 1;
-                        base = slash;
-                    } else if (mbi.Type == MEM_MAPPED) base = "(mapped file)";
-                    top[5].bytes = mbi.RegionSize;
-                    lstrcpynA(top[5].name, base, sizeof(top[5].name));
-                    for (i2 = 5; i2 > 0 && top[i2].bytes > top[i2-1].bytes; i2--) {
-                        SIZE_T tb = top[i2].bytes; char tn[64];
-                        lstrcpynA(tn, top[i2].name, sizeof(tn));
-                        top[i2].bytes = top[i2-1].bytes;
-                        lstrcpynA(top[i2].name, top[i2-1].name, sizeof(top[i2].name));
-                        top[i2-1].bytes = tb;
-                        lstrcpynA(top[i2-1].name, tn, sizeof(top[i2-1].name));
-                    }
-                }
-            }
-            if (mbi.RegionSize == 0) break;
-            p += mbi.RegionSize;
-        }
-        u9log_line("GLMEM   by type: image %u MB, mapped %u MB, private %u MB",
-                   (unsigned)(img / (1024u*1024u)), (unsigned)(mapped / (1024u*1024u)),
-                   (unsigned)(priv / (1024u*1024u)));
-        for (j = 0, n = 0; j < 6; j++)
-            if (top[j].bytes >= 8u * 1024u * 1024u) {
-                u9log_line("GLMEM   largest #%u: %4u MB  %s", ++n,
-                           (unsigned)(top[j].bytes / (1024u*1024u)), top[j].name);
-            }
-    }
+               (unsigned)(g_census.committed / (1024u * 1024u)),
+               (unsigned)(g_census.reserved  / (1024u * 1024u)),
+               (unsigned)(g_census.freeTotal / (1024u * 1024u)),
+               (unsigned)(g_census.largestFree / (1024u * 1024u)));
+    u9log_line("GLMEM   by type: image %u MB, mapped %u MB, private %u MB",
+               (unsigned)(g_census.img / (1024u*1024u)), (unsigned)(g_census.mapped / (1024u*1024u)),
+               (unsigned)(g_census.priv / (1024u*1024u)));
+    for (j = 0, n = 0; j < 6; j++)
+        if (g_census.top[j].bytes >= 8u * 1024u * 1024u)
+            u9log_line("GLMEM   largest #%u: %4u MB  %s", ++n,
+                       (unsigned)(g_census.top[j].bytes / (1024u*1024u)), g_census.top[j].name);
 }
 
 static void U9CALL h_setMaterialPooled(U9Renderer *self, void *mat)
@@ -1264,7 +1273,8 @@ static void U9CALL h_present(U9Renderer *self)
     uint32_t vtx  = *(uint32_t *)U9_STAT_VERTICES;
     uint32_t clip = *(uint32_t *)U9_STAT_CLIPPED;
 
-    if ((u9log_frame() % 300) == 0) { log_address_space(); u9crash_report_tally(); }
+    if ((u9log_frame() % 300) == 0) { census_begin(); u9crash_report_tally(); }
+    census_step();
     if (u9cfg_int("area_occupancy", 1) && (u9log_frame() % 30) == 0) {
         area_scan();
         if ((u9log_frame() % 600) == 0)

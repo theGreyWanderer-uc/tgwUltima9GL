@@ -46,6 +46,8 @@ static void diag_open(void)
     u9log_line("CRASH diagnostics -> %s", path);
 }
 
+static int g_noFlush;
+
 void u9diag_line(const char *fmt, ...)
 {
     char line[1024];
@@ -61,7 +63,7 @@ void u9diag_line(const char *fmt, ...)
     line[n++] = 13;
     line[n++] = 10;
     WriteFile(g_file, line, (DWORD)n, &wrote, NULL);
-    FlushFileBuffers(g_file);
+    if (!g_noFlush) FlushFileBuffers(g_file);
 }
 
 #define U9CRASH_CODES 24
@@ -452,7 +454,15 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static void report_tally(void);
 void u9crash_report_tally(void)
+{
+    g_noFlush = 1;
+    report_tally();
+    g_noFlush = 0;
+}
+
+static void report_tally(void)
 {
     unsigned i;
 

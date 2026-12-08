@@ -9,7 +9,19 @@ typedef struct {
     float engineW, engineH;
     float sx, sy, cx, cy;
     float m[12];
+    float wa[3], wb[3], wc[3];
 } U9FrameView;
+
+static inline int u9_world_of(const U9FrameView *v, const float *f, float out[3])
+{
+    float q = f[6], w;
+    int k;
+    if (q == 0.0f) return 0;
+    w = 1.0f / q;
+    for (k = 0; k < 3; k++)
+        out[k] = w * (v->wa[k] * f[0] + v->wb[k] * f[1] + v->wc[k]) + v->m[k * 4 + 3];
+    return 1;
+}
 
 int u9gl_frame_view(U9FrameView *out);
 

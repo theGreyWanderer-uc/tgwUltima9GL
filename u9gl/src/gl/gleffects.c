@@ -1,5 +1,5 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,15 +106,7 @@ static void tex_read(FxTex *t, unsigned glTex)
 
 static int world_of(const U9FrameView *v, const float *f, float out[3])
 {
-    float q = f[6], w, cs[3];
-    int k;
-    if (q == 0.0f) return 0;
-    w = 1.0f / q;
-    cs[0] = (f[0] - v->cx) * w / v->sx;
-    cs[1] = w;
-    cs[2] = (v->cy - f[1]) * w / v->sy;
-    for (k = 0; k < 3; k++) out[k] = v->m[k * 4] * cs[0] + v->m[k * 4 + 1] * cs[1] + v->m[k * 4 + 2] * cs[2] + v->m[k * 4 + 3];
-    return 1;
+    return u9_world_of(v, f, out);
 }
 
 static void group_add(const U9EffectRun *r, const float p[3], const unsigned char *rgba)
@@ -272,12 +264,15 @@ static int      g_sootTex[FIRE_TEX_MAX], g_nSootTex, g_soot = 0;
 #define GLOW_AVATAR_HI  300.0f
 static int      g_glowTex[FIRE_TEX_MAX], g_nGlowTex, g_glowOn = 1, g_glowStr = 100, g_glowRange = 600;
 static int      g_glowSettleMs = 5000;
+static int      g_noShTex[FIRE_TEX_MAX], g_nNoShTex;
 static unsigned g_glowSettled, g_glowDropped, g_glowByAvatar;
 static int      g_gainTex[FIRE_TEX_MAX], g_nGainTex, g_glowGain = 100;
 static Fire     g_fire[FIRE_MAX];
 static int      g_nFire, g_fireMap = -1;
 static unsigned g_fireLoads;
 static unsigned g_fireLearnt, g_fireForgot, g_fireHidden, g_fireFull, g_fireLines, g_fireLitMax;
+static int      g_fireNear = 64;
+static unsigned g_fireNearSkip;
 
 static int id_list(const char *s, int *out)
 {
@@ -312,6 +307,7 @@ static void fire_settings(void)
     g_glowRange = u9cfg_int("gl_glow_light_range", 600);
     g_glowSettleMs = u9cfg_int("gl_glow_light_settle_ms", 5000);
     if (g_glowSettleMs < 0) g_glowSettleMs = 0;
+    g_nNoShTex = id_list(u9cfg_str("gl_glow_light_noshadow_textures", "6429"), g_noShTex);
     g_nGainTex  = id_list(u9cfg_str("gl_glow_gain_textures", "6413,6414"), g_gainTex);
     g_glowGain  = u9cfg_int("gl_glow_gain", 100);
 }
@@ -320,6 +316,13 @@ static int glow_texture(int id)
 {
     int i;
     for (i = 0; i < g_nGlowTex; i++) if (g_glowTex[i] == id) return 1;
+    return 0;
+}
+
+static int noshadow_texture(int id)
+{
+    int i;
+    for (i = 0; i < g_nNoShTex; i++) if (g_noShTex[i] == id) return 1;
     return 0;
 }
 
@@ -524,12 +527,24 @@ int u9fx_fire_lights(U9LightSnap *all, int n, int cap, const U9FrameView *v, int
     s = (float)(dungeon ? g_fireDunStr : g_fireStr) / 100.0f;
     if ((!g_fireOn || s <= 0.0f) && (!g_glowOn || g_glowStr <= 0) && u9glpost_dome_strength() <= 0.0f) return n;
     for (k = 0; k < 3; k++) ahead[k] = v->m[k * 4 + 3] + v->m[k * 4 + 1] * 600.0f;
+    g_fireNearSkip = 0;
     for (k = 0; k < g_nFire; k++) {
         const Fire *F = &g_fire[k];
         float dx, dy, dz, dd;
         if (!F->used || !F->seen) continue;
         if (u9glpost_dome_tex(F->tex) ? u9glpost_dome_strength() <= 0.0f
             : glow_texture(F->tex) ? (!g_glowOn || g_glowStr <= 0) : (!g_fireOn || s <= 0.0f)) continue;
+        if (g_fireNear > 0 && !u9glpost_dome_tex(F->tex) && !glow_texture(F->tex)) {
+            float r2 = (float)g_fireNear * (float)g_fireNear;
+            int e;
+            for (e = 0; e < n; e++) {
+                const U9LightSnap *L = &all[e];
+                float ex = L->pos[0] - F->p[0], ey = L->pos[1] - F->p[1], ez = L->pos[2] - F->p[2];
+                if (L->type < 0 || L->range <= 0.0f) continue;
+                if (ex * ex + ey * ey + ez * ez < r2) break;
+            }
+            if (e < n) { g_fireNearSkip++; continue; }
+        }
         dx = F->p[0] - ahead[0]; dy = F->p[1] - ahead[1]; dz = F->p[2] - ahead[2];
         dd = dx * dx + dy * dy + dz * dz;
         if (dd > 4000.0f * 4000.0f || (nb == U9FX_LIGHTS && dd >= bd[nb - 1])) continue;
@@ -556,6 +571,7 @@ int u9fx_fire_lights(U9LightSnap *all, int n, int cap, const U9FrameView *v, int
         l->rec = 0xE1000000u + (unsigned)best[k];
         l->type = U9TYPE_FIRE_LIGHT;
         if (dome) l->flags |= U9LIGHT_SOFT;
+        if (glow && !dome && noshadow_texture(F->tex)) l->flags |= U9LIGHT_NOSHADOW;
     }
     if ((unsigned)nb > g_fireLitMax) g_fireLitMax = (unsigned)nb;
     return n;
@@ -574,9 +590,11 @@ void u9fx_fire_command(const char *arg, void (*out)(const char *fmt, ...))
     else if (!strncmp(arg, "range ", 6)) g_fireRange = atoi(arg + 6);
     else if (!strcmp(arg, "forget")) { memset(g_fire, 0, sizeof g_fire); g_nFire = 0; }
     else if (!strncmp(arg, "soot ", 5)) g_soot = atoi(arg + 5);
+    else if (!strcmp(arg, "near off")) g_fireNear = 0;
+    else if (!strncmp(arg, "near ", 5)) g_fireNear = atoi(arg + 5);
     else if (*arg) {
         out("pool fire on|off | strength <percent> (Britannia, Earth) | dungeon <percent> (other maps) |"
-            " range <units> | soot <percent of its opacity> | forget");
+            " range <units> | soot <percent of its opacity> | near <units>|off | forget");
         return;
     }
     if (g_fireStr < 0) g_fireStr = 0;
@@ -584,6 +602,8 @@ void u9fx_fire_command(const char *arg, void (*out)(const char *fmt, ...))
     if (g_fireRange < 50) g_fireRange = 50;
     if (g_soot < 0) g_soot = 0;
     if (g_soot > 100) g_soot = 100;
+    if (g_fireNear < 0) g_fireNear = 0;
+    if (g_fireNear > 1000) g_fireNear = 1000;
     if (*arg) u9log_line("GLFX fire: '%s' - %s, strength %d%%, dungeon %d%%, range %d, soot %d%%", arg,
                          g_fireOn ? "on" : "off", g_fireStr, g_fireDunStr, g_fireRange, g_soot);
     for (i = 0; i < g_nFire; i++) known += g_fire[i].used;
@@ -591,6 +611,11 @@ void u9fx_fire_command(const char *arg, void (*out)(const char *fmt, ...))
         " %u learnt, %u forgotten, %u kept while hidden this session; soot halo %d%% of its opacity",
         g_fireOn ? "on" : "off", known, g_fireMap, g_fireStr, g_fireDunStr, g_fireRange, g_fireLearnt,
         g_fireForgot, g_fireHidden, g_soot);
+    if (g_fireNear > 0)
+        out("a fire with an engine light within %d adds none of its own (%u left to the engine's last frame); 'pool fire near off': every fire lit",
+            g_fireNear, g_fireNearSkip);
+    else
+        out("every fire lit, even beside an engine light (near off)");
 }
 
 void u9fx_glow_command(const char *arg, void (*out)(const char *fmt, ...))
@@ -621,9 +646,10 @@ void u9fx_glow_command(const char *arg, void (*out)(const char *fmt, ...))
         settled += g_fire[i].settled;
     }
     out("glow lights %s: %d known on map %d (%d settled, kept for the visit); strength %d%%, range %d;"
-        " textures %d listed (gl_glow_light_textures); faint glows x%d%% (%d gl_glow_gain_textures)",
+        " textures %d listed (gl_glow_light_textures); faint glows x%d%% (%d gl_glow_gain_textures);"
+        " %d cast no shadow (gl_glow_light_noshadow_textures)",
         g_glowOn ? "on" : "off", known, g_fireMap, settled, g_glowStr, g_glowRange, g_nGlowTex, g_glowGain,
-        g_nGainTex);
+        g_nGainTex, g_nNoShTex);
     out("  this session: %u settled after %d ms still, %u dropped unsettled, %u first drawn on the Avatar",
         g_glowSettled, g_glowSettleMs, g_glowDropped, g_glowByAvatar);
 }

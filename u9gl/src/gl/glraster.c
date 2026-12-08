@@ -1,7 +1,8 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <math.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -10,11 +11,13 @@
 #include "glaa.h"
 #include "glrays.h"
 #include "glshadow.h"
+#include "bench.h"
 #include "gleffects.h"
 #include "glfog.h"
 #include "glbeam.h"
 #include "glshot.h"
 #include "metrics.h"
+#include "glmousemap.h"
 
 #include "u9renderer.h"
 #include "../../addresses.h"
@@ -85,11 +88,29 @@ typedef struct {
     float    bloomShare;
     const char *bloomWhy;
     int      anim;
+    int      win;
 } GlRun;
 
 #define U9GL_BF_VERTS   (64 * 1024 * 3)
 #define U9GL_BF_RUNS    2048
-static GlVert   g_verts[U9GL_MAX_VERTS + U9GL_BF_VERTS];
+static GlVert   g_vertsA[U9GL_MAX_VERTS + U9GL_BF_VERTS];
+static GlVert  *g_verts = g_vertsA;
+static GlVert  *g_vertsB;
+static int      g_vertsTurn;
+
+static void verts_turn(void)
+{
+    g_vertsTurn = 0;
+    if (!u9q_async()) { g_verts = g_vertsA; return; }
+    if (!g_vertsB) {
+        g_vertsB = (GlVert *)malloc(sizeof g_vertsA);
+        if (!g_vertsB) { u9log_line("GLRAST no memory for the second vertex array - the render thread waits instead"); return; }
+    }
+    g_verts = g_verts == g_vertsA ? g_vertsB : g_vertsA;
+}
+#define VERTS_TURN() do { if (g_vertsTurn) verts_turn(); } while (0)
+
+void u9gl_verts_frame_done(void) { g_vertsTurn = 1; }
 static unsigned g_count;
 static unsigned g_dropped;
 
@@ -116,8 +137,11 @@ void u9gl_water_cover_command(const char *v, void (*out)(const char *fmt, ...))
         g_waterCover ? "on" : "off", g_waterCovered);
 }
 volatile unsigned char *u9gl_anim_flag(void) { return &g_u9Anim; }
+
 static int g_casterAnim;
 int u9gl_caster_anim(void) { return g_casterAnim; }
+static int g_casterTexId = -1;
+int u9gl_caster_texid(void) { return g_casterTexId; }
 void u9gl_anim_draw_frame_end(void);
 volatile unsigned char *u9gl_back_face_flag(void) { return &g_u9BackFace; }
 int u9gl_caster_drawn(unsigned first) { return first < U9GL_MAX_VERTS; }
@@ -435,6 +459,7 @@ void u9gl_flush_census(const void *renderer, int slot, unsigned count,
 static void run_fill(GlRun *r)
 {
     r->anim       = g_u9Anim;
+    r->win        = 0;
     r->depthWrite = g_depthWrite;
     r->depthTest  = g_depthTest;
     r->mat        = g_mat;
@@ -945,6 +970,7 @@ static float fogb_density(float w)
 {
     unsigned lo = 0, hi = U9_FOG_TABLE_SIZE - 1, mid;
     float t, v;
+    U9B_COUNT(U9B_FOG_LOOKUPS, 1);
 
     if (!g_fogBActive) return 0.0f;
     if (!g_fogBwMax || w < g_fogBwMin) g_fogBwMin = w;
@@ -952,8 +978,18 @@ static float fogb_density(float w)
     if (w <= g_fogBw[0])  v = (float)g_fogBTable[0];
     else if (w >= g_fogBw[hi]) v = (float)g_fogBTable[hi];
     else {
-        while (hi - lo > 1) { mid = (lo + hi) / 2;
-                              if (w < g_fogBw[mid]) hi = mid; else lo = mid; }
+        union { float f; uint32_t u; } bits;
+        uint32_t ex;
+        bits.f = w;
+        ex = (bits.u >> 23) - 127u;
+        if (ex < 15u) {
+            const float *g = &g_fogBw[4u * ex];
+            lo = 4u * ex + (w >= g[1]) + (w >= g[2]) + (w >= g[3]);
+            hi = lo + 1u;
+        } else {
+            while (hi - lo > 1) { mid = (lo + hi) / 2;
+                                  if (w < g_fogBw[mid]) hi = mid; else lo = mid; }
+        }
         t = (w - g_fogBw[lo]) / (g_fogBw[hi] - g_fogBw[lo]);
         v = (float)g_fogBTable[lo] + t * ((float)g_fogBTable[hi] - (float)g_fogBTable[lo]);
     }
@@ -1039,7 +1075,9 @@ static void run_alpha_raw(float a)
 
 static void push(const U9Vertex *v, float alpha)
 {
-    GlVert *o = &g_verts[g_count++];
+    GlVert *o;
+    VERTS_TURN();
+    o = &g_verts[g_count++];
     bbox(v->x, v->y);
     run_depth(v->z);
     o->x = v->x;
@@ -1059,9 +1097,10 @@ static void push(const U9Vertex *v, float alpha)
     {
         float mx = v->r > v->g ? (v->r > v->b ? v->r : v->b)
                                : (v->g > v->b ? v->g : v->b);
+        unsigned m = (unsigned)(int)mx;
         g_colN++;
-        g_colSum += (unsigned)((v->r + v->g + v->b) / 3.0f);
-        if ((unsigned)mx > g_colMax) g_colMax = (unsigned)mx;
+        g_colSum += (unsigned)(int)((v->r + v->g + v->b) / 3.0f);
+        if (m > g_colMax) g_colMax = m;
         if (mx > 255.0f) g_colClipped++;
         g_alphaSum += o->rgba[3];
     }
@@ -1112,6 +1151,7 @@ static void bf_tri(const U9Vertex *const v[3], const void *mat)
         r->bloomWhy = "a back face: a caster, never drawn";
         r->anim = g_u9Anim;
     }
+    VERTS_TURN();
     for (k = 0; k < 3; k++) {
         GlVert *o = &g_verts[U9GL_MAX_VERTS + g_bfCount++];
         const U9Vertex *p = v[k];
@@ -1235,7 +1275,9 @@ void u9gl_poly(const void *renderer, unsigned count, const void *verts,
             const float *v = f + idx[k] * GRV_FLOATS;
             float oow = v[GRV_OOW];
             float eyeZ = v[GRV_Z];
-            GlVert *o = &g_verts[g_count++];
+            GlVert *o;
+            VERTS_TURN();
+            o = &g_verts[g_count++];
             o->x = v[GRV_X];
             o->y = v[GRV_Y];
             bbox(o->x, o->y);
@@ -1583,6 +1625,600 @@ static int glare_scale(const GlRun *r)
     return (r->texId < 0 && r->zMin <= 10.0f && glare_colour(r)) ? u9rays_glare() : 100;
 }
 
+#define UI_TILE_GW    100.0f
+#define UI_TILE_GH    180.0f
+#define UI_ICON_GW    37.5f
+#define UI_ICON_GH    66.7f
+#define UI_EDGE_GH    1.8f
+#define UI_BAR_GH     111.0f
+#define UI_TOUCH_GW   0.25f
+#define UI_TOUCH_GH   0.45f
+#define UI_BOX_MAX    256u
+
+typedef struct {
+    float x0, y0, x1, y1;
+    float ox0, oy0, ox1, oy1;
+    float fx, cx, cy, sx, sy, rx, ry;
+    int   top, hud;
+    uintptr_t widget;
+    int   wx, wy;
+    unsigned tex;
+    unsigned ntri;
+    float    tri[4][3][4];
+} UiBox;
+
+#define UI_MASK_MAX 16
+#define UI_MASK_AGE 300u
+typedef struct {
+    unsigned tex; int w, h; unsigned frame; unsigned char *a; size_t cap;
+    volatile LONG rstate;
+    unsigned rtex, rframe; int rw, rh; unsigned char *rbuf; size_t rw_cap;
+} UiMask;
+static UiMask g_uiMask[UI_MASK_MAX];
+
+typedef struct { float cx, cy, sx, sy, rx, ry; unsigned char hud, win, held; } UiPlace;
+
+#define UI_LAYER_MAX 96
+static U9UiLayer g_uiLayer[UI_LAYER_MAX];
+static int       g_uiLayerN;
+
+static UiBox    g_uiBox[UI_BOX_MAX], g_uiBoxPrev[UI_BOX_MAX];
+static unsigned g_uiBoxN, g_uiBoxPrevN;
+static int      g_uiBackdrop;
+static UiPlace *g_uiPlace;
+static unsigned g_uiPlaceCap;
+static float  (*g_uiKeep)[2];
+static unsigned g_uiKeepCap, g_uiKeepN;
+
+static float run_gw(const GlRun *r, float W) { return (r->x1 - r->x0) * 640.0f / W; }
+static float run_gh(const GlRun *r, float H) { return (r->y1 - r->y0) * 480.0f / H; }
+
+static int ui_unstretch(void)
+{
+    static int v = -1;
+    if (v < 0) v = u9cfg_int("ui_unstretch", 0) ? 1 : 0;
+    return v;
+}
+
+int u9gl_ui_active(void) { return ui_unstretch(); }
+
+static void ui_fwd(float cx, float cy, float sx, float sy, float fx, float *x, float *y)
+{
+    *x = sx + (*x - cx) * fx;
+    *y += sy - cy;
+}
+
+static int ui_small(const UiBox *b, float W, float H)
+{
+    if (b->widget) return 0;
+    return (b->ox1 - b->ox0) * 640.0f / W < UI_ICON_GW && (b->oy1 - b->oy0) * 480.0f / H < UI_ICON_GH;
+}
+
+static float g_uiW = 640.0f, g_uiH = 480.0f;
+
+static unsigned g_uiFrame;
+
+unsigned u9gl_ui_frame(void) { return g_uiFrame; }
+
+int u9gl_ui_box_info(int k, float r[4], float o[4], int *hud)
+{
+    const UiBox *b;
+    if (k < 0 || (unsigned)k >= g_uiBoxN) return 0;
+    b = &g_uiBox[k];
+    r[0] = b->x0; r[1] = b->y0; r[2] = b->x1; r[3] = b->y1;
+    if (o) { o[0] = b->ox0; o[1] = b->oy0; o[2] = b->ox1; o[3] = b->oy1; }
+    *hud = b->hud;
+    return 1;
+}
+
+int u9gl_ui_window_moved(const float o[4])
+{
+    unsigned k;
+    int elsewhere = 0;
+    float w = o[2] - o[0], h = o[3] - o[1];
+    for (k = 0; k < g_uiBoxN; k++) {
+        const UiBox *b = &g_uiBox[k];
+        if (b->hud || ui_small(b, g_uiW, g_uiH)) continue;
+        if (fabsf((b->ox1 - b->ox0) - w) > 1.0f || fabsf((b->oy1 - b->oy0) - h) > 1.0f) continue;
+        if (fabsf(b->ox0 - o[0]) <= 1.0f && fabsf(b->oy0 - o[1]) <= 1.0f) return 0;
+        elsewhere = 1;
+    }
+    return elsewhere;
+}
+
+uintptr_t u9gl_ui_box_window(int k, int at[2])
+{
+    if (k < 0 || (unsigned)k >= g_uiBoxN || !g_uiBox[k].widget) return 0;
+    at[0] = g_uiBox[k].wx; at[1] = g_uiBox[k].wy;
+    return g_uiBox[k].widget;
+}
+
+int u9gl_ui_window_at(uintptr_t widget, int at[2])
+{
+    int i;
+    for (i = 0; i < g_uiLayerN; i++)
+        if (g_uiLayer[i].widget == widget) { at[0] = (int)g_uiLayer[i].x; at[1] = (int)g_uiLayer[i].y; return 1; }
+    return 0;
+}
+
+void u9gl_ui_windows_log(void)
+{
+    int i;
+    unsigned k;
+    for (i = 0; i < g_uiLayerN; i++) {
+        const U9UiLayer *w = &g_uiLayer[i];
+        char s[200];
+        int n = 0;
+        s[0] = 0;
+        for (k = 0; w->what == U9UI_WINDOW && k < g_uiBoxN && n < 150; k++)
+            if (g_uiBox[k].widget == w->widget)
+                n += snprintf(s + n, sizeof s - (size_t)n, " [%.0f,%.0f-%.0f,%.0f]", (double)g_uiBox[k].x0,
+                              (double)g_uiBox[k].y0, (double)g_uiBox[k].x1, (double)g_uiBox[k].y1);
+        u9gl_ui_diag_count();
+        u9log_line("UILAYER frame %u %s %08X grid %.0f,%.0f %.0fx%.0f tex %d (%d tiles)%s%s%s%s", g_uiFrame,
+                   w->what == U9UI_WINDOW ? "window" : w->what == U9UI_ICON ? "icon" : "other",
+                   (unsigned)w->widget, (double)w->x, (double)w->y, (double)w->w, (double)w->h, w->tex[0],
+                   w->tiles, w->framed ? " framed" : "", n ? " drawn (engine px)" : "", s, n >= 150 ? " ..." : "");
+    }
+}
+
+static void ui_mask_read(unsigned long k)
+{
+    UiMask *m = &g_uiMask[k];
+    GLint prev = 0, align = 4, w = 0, h = 0;
+    u9gl_real.GetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+    u9gl_real.GetIntegerv(GL_PACK_ALIGNMENT, &align);
+    u9gl_real.BindTexture(GL_TEXTURE_2D, (GLuint)m->rtex);
+    u9gl_real.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+    u9gl_real.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    m->rw = m->rh = 0;
+    if (w > 0 && h > 0 && w <= 2048 && h <= 2048) {
+        unsigned char *a = (m->rw_cap >= (size_t)w * (size_t)h) ? m->rbuf
+                         : realloc(m->rbuf, (size_t)w * (size_t)h);
+        if (a) {
+            if (a != m->rbuf) { m->rbuf = a; m->rw_cap = (size_t)w * (size_t)h; }
+            u9gl_real.PixelStorei(GL_PACK_ALIGNMENT, 1);
+            u9gl_real.GetTexImage(GL_TEXTURE_2D, 0, GL_ALPHA, GL_UNSIGNED_BYTE, a);
+            u9gl_real.PixelStorei(GL_PACK_ALIGNMENT, align);
+            m->rw = w; m->rh = h;
+        }
+    }
+    u9gl_real.BindTexture(GL_TEXTURE_2D, (GLuint)prev);
+    InterlockedExchange(&m->rstate, 2);
+}
+
+static void ui_mask_take(UiMask *m)
+{
+    unsigned char *t;
+    size_t cap;
+    if (m->rstate == 1 && g_uiFrame - m->rframe > 600u) {
+        static unsigned shown;
+        if (shown++ < 4) u9log_line("UIMASK read of gl tex %u never came back - dropped", m->rtex);
+        InterlockedExchange(&m->rstate, 0);
+        return;
+    }
+    if (m->rstate != 2) return;
+    if (m->rw > 0 && m->rh > 0) {
+        t = m->a; m->a = m->rbuf; m->rbuf = t;
+        cap = m->cap; m->cap = m->rw_cap; m->rw_cap = cap;
+        m->w = m->rw; m->h = m->rh; m->tex = m->rtex;
+    } else if (m->tex != m->rtex) {
+        m->tex = 0;
+    }
+    m->frame = g_uiFrame;
+    InterlockedExchange(&m->rstate, 0);
+}
+
+static const UiMask *ui_mask(unsigned tex)
+{
+    unsigned k, oldest = 0, use;
+    UiMask *m = NULL;
+    if (!tex) return NULL;
+    for (k = 0; k < UI_MASK_MAX; k++) {
+        ui_mask_take(&g_uiMask[k]);
+        if (g_uiMask[k].tex == tex || (g_uiMask[k].rstate && g_uiMask[k].rtex == tex)) { m = &g_uiMask[k]; break; }
+        if (!g_uiMask[k].rstate && g_uiMask[k].frame < g_uiMask[oldest].frame) oldest = k;
+    }
+    if (!m) {
+        if (g_uiMask[oldest].rstate) return NULL;
+        m = &g_uiMask[oldest];
+        m->tex = 0;
+    }
+    use = m->tex == tex && m->a;
+    if (!m->rstate && (!use || g_uiFrame - m->frame >= UI_MASK_AGE)) {
+        m->rtex = tex; m->rframe = g_uiFrame;
+        m->rstate = 1;
+        if (!use) m->frame = g_uiFrame;
+        u9q_call(ui_mask_read, (unsigned long)(m - g_uiMask));
+        ui_mask_take(m);
+        use = m->tex == tex && m->a;
+    }
+    return use ? m : NULL;
+}
+
+static int ui_opaque(const UiBox *b, float x, float y)
+{
+    unsigned k, t;
+    const UiMask *m = NULL;
+    if (!b->ntri || !b->tex) return 1;
+    for (k = 0; k < UI_MASK_MAX; k++)
+        if (g_uiMask[k].tex == b->tex && g_uiMask[k].a) { m = &g_uiMask[k]; break; }
+    if (!m) return 1;
+    for (t = 0; t < b->ntri; t++) {
+        const float *a = b->tri[t][0], *c1 = b->tri[t][1], *c2 = b->tri[t][2];
+        float d = (c1[1] - c2[1]) * (a[0] - c2[0]) + (c2[0] - c1[0]) * (a[1] - c2[1]), wa, wb, wc, u, v;
+        int tx, ty;
+        if (d > -1e-6f && d < 1e-6f) continue;
+        wa = ((c1[1] - c2[1]) * (x - c2[0]) + (c2[0] - c1[0]) * (y - c2[1])) / d;
+        wb = ((c2[1] - a[1]) * (x - c2[0]) + (a[0] - c2[0]) * (y - c2[1])) / d;
+        wc = 1.0f - wa - wb;
+        if (wa < -0.001f || wb < -0.001f || wc < -0.001f) continue;
+        u = wa * a[2] + wb * c1[2] + wc * c2[2];
+        v = wa * a[3] + wb * c1[3] + wc * c2[3];
+        u -= floorf(u); v -= floorf(v);
+        tx = (int)(u * (float)m->w); ty = (int)(v * (float)m->h);
+        if (tx >= m->w) tx = m->w - 1;
+        if (ty >= m->h) ty = m->h - 1;
+        return m->a[(size_t)ty * (size_t)m->w + (size_t)tx] >= 64;
+    }
+    return 0;
+}
+
+int u9gl_ui_picture_solid(int k, float x, float y)
+{
+    return k >= 0 && (unsigned)k < g_uiBoxN && ui_opaque(&g_uiBox[k], x, y);
+}
+
+static int ui_solid(const UiBox *b, float x, float y)
+{
+    int g = u9gl_ui_game_hit(x * 640.0f / g_uiW, y * 480.0f / g_uiH,
+                             b->widget ? b->widget : b->hud ? U9UI_NO_WINDOWS : 0);
+    return g >= 0 ? g : ui_opaque(b, x, y);
+}
+
+int u9gl_ui_world_point(float *x, float *y)
+{
+    float mx = g_uiW / 640.0f, my = g_uiH / 480.0f;
+    int moved = 0, pass;
+    for (pass = 0; pass < 4; pass++) {
+        unsigned k;
+        int again = 0;
+        if (u9gl_ui_game_hit(*x * 640.0f / g_uiW, *y * 480.0f / g_uiH, 0) == 0) break;
+        for (k = 0; k < g_uiBoxN; k++) {
+            const UiBox *b = &g_uiBox[k];
+            if (ui_small(b, g_uiW, g_uiH)) continue;
+            if (*x < b->ox0 || *x > b->ox1 || *y < b->oy0 || *y > b->oy1) continue;
+            if (b->hud) {
+                if (!ui_solid(b, *x, *y)) continue;
+                *y = b->top ? b->oy1 + my : b->oy0 - my;
+            } else {
+                float dl = *x - b->ox0, dr = b->ox1 - *x, dt = *y - b->oy0, db = b->oy1 - *y;
+                float m = dl < dr ? dl : dr, mv = dt < db ? dt : db;
+                if (m <= mv) *x = dl < dr ? b->ox0 - mx : b->ox1 + mx;
+                else         *y = dt < db ? b->oy0 - my : b->oy1 + my;
+            }
+            moved = again = 1;
+        }
+        if (!again) break;
+    }
+    return moved;
+}
+
+int u9gl_ui_unmap(float *x, float *y, float *rx, float *ry)
+{
+    unsigned k;
+    for (k = g_uiBoxN; k-- > 0; ) {
+        const UiBox *b = &g_uiBox[k];
+        if (ui_small(b, g_uiW, g_uiH)) continue;
+        if (*x >= b->x0 && *x <= b->x1 && *y >= b->y0 && *y <= b->y1) {
+            float ex = b->cx + (*x - b->sx) / b->fx;
+            float ey = *y + b->cy - b->sy;
+            if (!ui_solid(b, ex, ey)) continue;
+            *x = ex;
+            *y = ey;
+            if (rx) *rx = b->rx;
+            if (ry) *ry = b->ry;
+            return (int)k + 1;
+        }
+    }
+    return 0;
+}
+
+static int ui_fwd_boxes(const UiBox *bx, unsigned n, float *x, float *y)
+{
+    unsigned k;
+    for (k = n; k-- > 0; ) {
+        const UiBox *b = &bx[k];
+        if (ui_small(b, g_uiW, g_uiH)) continue;
+        if (*x >= b->ox0 && *x <= b->ox1 && *y >= b->oy0 && *y <= b->oy1 && ui_solid(b, *x, *y)) {
+            ui_fwd(b->cx, b->cy, b->sx, b->sy, b->fx, x, y);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int u9gl_ui_fwd(float *x, float *y) { return ui_fwd_boxes(g_uiBox, g_uiBoxN, x, y); }
+
+static int cursor_side(float g, float lo, float hi, int cut) { return cut ? g > 0.0f && g < 130.0f : g > lo && g < hi; }
+
+static int cursor_at_mouse(const GlRun *r, float W, float H)
+{
+    float mx, my;
+    if (!u9gl_mousemap_engine_point(&mx, &my)) return 0;
+    return run_gw(r, W) < 130.0f && run_gh(r, H) < 130.0f && r->count <= 18 &&
+           fabsf(r->x0 - mx) * 640.0f / W <= 4.0f && fabsf(r->y0 - my) * 480.0f / H <= 4.0f;
+}
+
+static int cursor_run(const GlRun *r, float W, float H)
+{
+    float gw = run_gw(r, W), gh = run_gh(r, H);
+    if (r->win) return 0;
+    if (r->texId == 1900) return 1;
+    if (r->count == 6 && cursor_side(gw, 124.0f, 130.0f, r->x1 >= W - 1.0f) &&
+        cursor_side(gh, 124.0f, 130.0f, r->y1 >= H - 1.0f)) return 1;
+    return cursor_at_mouse(r, W, H) ? 2 : 0;
+}
+
+static int ui_tile(const GlRun *r, float W, float H)
+{
+    return run_gw(r, W) >= UI_TILE_GW && run_gh(r, H) >= UI_TILE_GH;
+}
+
+static int ui_as_drawn(const GlRun *r, float W, float H)
+{
+    return g_uiBackdrop && !r->win && (r->book || ui_tile(r, W, H));
+}
+
+static int ui_spread(float wo, float f, float W) { return W - wo > 1.0f && W - wo * f > 1.0f; }
+
+static float ui_edge_fwd(float l, float wo, float f, float W)
+{
+    float ws = wo * f;
+    if (!ui_spread(wo, f, W)) return l + (wo - ws) * 0.5f;
+    if (l < 0.0f) return l * f;
+    if (l > W - wo) return W - ws + (l - (W - wo)) * f;
+    return l * (W - ws) / (W - wo);
+}
+
+static float ui_edge_back(float d, float wo, float f, float W)
+{
+    float ws = wo * f;
+    if (!ui_spread(wo, f, W)) return d - (wo - ws) * 0.5f;
+    if (d < 0.0f) return d / f;
+    if (d > W - ws) return W - wo + (d - (W - ws)) / f;
+    return d * (W - wo) / (W - ws);
+}
+
+static float ui_squeeze(float W, float H)
+{
+    return W > H * (4.0f / 3.0f) ? H * (4.0f / 3.0f) / W : 1.0f;
+}
+
+int u9gl_ui_drag(uintptr_t widget, const int at[2], float *dx)
+{
+    float W = g_uiW, fx = ui_squeeze(W, g_uiH);
+    int i;
+    for (i = 0; i < g_uiLayerN; i++)
+        if (g_uiLayer[i].widget == widget) {
+            float w = g_uiLayer[i].w * W / 640.0f, l = (float)at[0] * W / 640.0f;
+            *dx = ui_edge_back(ui_edge_fwd(l, w, fx, W) + *dx, w, fx, W) - l;
+            return 1;
+        }
+    return 0;
+}
+
+static void ui_place(UiPlace *p, float x0, float y0, float x1, float y1, float W, float H)
+{
+    float fx = ui_squeeze(W, H), wo = x1 - x0;
+
+    p->hud = p->win = p->held = 0;
+    p->cx = (x0 + x1) * 0.5f;
+    p->cy = p->sy = (y0 + y1) * 0.5f;
+    p->sx = ui_edge_fwd(x0, wo, fx, W) + wo * fx * 0.5f;
+    p->rx = ui_spread(wo, fx, W) ? (W - wo) / (W - wo * fx) : 1.0f;
+    p->ry = 1.0f;
+}
+
+static int ui_layer_of(unsigned i, float W, float H)
+{
+    unsigned j = i;
+    int l, t;
+    while (j < g_runCount && j < i + 12u && g_runs[j].texId < 0 && interface_mark(&g_runs[j], W, H)) j++;
+    if (j >= g_runCount || g_runs[j].texId < 0) return 0;
+    for (l = g_uiLayerN; l-- > 0; ) {
+        const U9UiLayer *u = &g_uiLayer[l];
+        if (u->what == U9UI_OTHER || (j != i && !u->framed)) continue;
+        for (t = 0; t < u->tiles; t++) if (u->tex[t] == g_runs[j].texId) return l + 1;
+    }
+    return 0;
+}
+
+static void ui_place_layer(UiPlace *p, int win, float W, float H)
+{
+    const U9UiLayer *u = &g_uiLayer[win - 1];
+    ui_place(p, u->x * W / 640.0f, u->y * H / 480.0f, (u->x + u->w) * W / 640.0f, (u->y + u->h) * H / 480.0f, W, H);
+    p->win = (unsigned char)win;
+    if (u->what == U9UI_ICON) {
+        float ex, ey, px, py, hx, hy;
+        if (u9gl_mousemap_dragging() && u9gl_mousemap_engine_point(&ex, &ey) && u9gl_mousemap_pointer(&px, &py)) {
+            u9gl_mousemap_event_point(&hx, &hy);
+            hx *= W / 640.0f; hy *= H / 480.0f;
+            if (fabsf(hx - p->cx) + fabsf(hy - p->cy) < fabsf(ex - p->cx) + fabsf(ey - p->cy)) { ex = hx; ey = hy; }
+            p->cx = ex; p->cy = ey; p->sx = px; p->sy = py;
+            p->held = 1;
+        }
+    }
+}
+
+static void ui_layout(float W, float H)
+{
+    unsigned ci, cj, cn = 0, cand[UI_BOX_MAX];
+    int par[UI_BOX_MAX];
+    float edge = H * UI_EDGE_GH / 480.0f, tx = W * UI_TOUCH_GW / 640.0f, ty = H * UI_TOUCH_GH / 480.0f;
+
+    memcpy(g_uiBoxPrev, g_uiBox, g_uiBoxN * sizeof g_uiBox[0]);
+    g_uiBoxPrevN = g_uiBoxN;
+    g_uiBoxN = 0;
+    g_uiW = W; g_uiH = H;
+    g_uiFrame++;
+    g_uiLayerN = 0;
+    if (!u9gl_ui_active()) return;
+    g_uiLayerN = u9gl_ui_layers(g_uiLayer, UI_LAYER_MAX);
+    for (ci = 0; ci < g_runCount; ci++)
+        g_runs[ci].win = g_runs[ci].count && interface_mark(&g_runs[ci], W, H) ? ui_layer_of(ci, W, H) : 0;
+
+    {
+        unsigned bi, bn = 0;
+        float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+        for (bi = 0; bi < g_runCount; bi++) {
+            const GlRun *br = &g_runs[bi];
+            if (!br->count || br->win || !ui_tile(br, W, H) || !interface_mark(br, W, H)) continue;
+            bn++;
+            if (br->x0 < bx0) bx0 = br->x0;
+            if (br->y0 < by0) by0 = br->y0;
+            if (br->x1 > bx1) bx1 = br->x1;
+            if (br->y1 > by1) by1 = br->y1;
+        }
+        g_uiBackdrop = bn >= 4 && bx1 - bx0 >= 0.9f * W && by1 - by0 >= 0.9f * H;
+    }
+
+    if (g_uiPlaceCap < g_runCount) {
+        unsigned cap = g_runCount + 256u;
+        UiPlace *p = realloc(g_uiPlace, cap * sizeof *p);
+        if (!p) return;
+        g_uiPlace = p;
+        g_uiPlaceCap = cap;
+    }
+    for (ci = 0; ci < g_runCount; ci++) {
+        const GlRun *cr = &g_runs[ci];
+        UiPlace *p = &g_uiPlace[ci];
+        p->hud = 1; p->win = p->held = 0; p->cx = p->sx = W * 0.5f; p->cy = p->sy = H * 0.5f; p->rx = p->ry = 1.0f;
+        if (!cr->count || cn >= UI_BOX_MAX || !interface_mark(cr, W, H)) continue;
+        if (ui_as_drawn(cr, W, H) || cursor_run(cr, W, H)) continue;
+        if (cr->win) { ui_place_layer(p, cr->win, W, H); continue; }
+        if ((cr->y0 <= edge || cr->y1 >= H - edge) && run_gh(cr, H) < UI_BAR_GH) continue;
+        p->hud = 0;
+        par[cn] = (int)cn; cand[cn++] = ci;
+    }
+    for (ci = 0; ci < cn; ci++)
+        for (cj = ci + 1; cj < cn; cj++) {
+            const GlRun *a = &g_runs[cand[ci]], *b = &g_runs[cand[cj]];
+            if (a->x0 <= b->x1 + tx && b->x0 <= a->x1 + tx &&
+                a->y0 <= b->y1 + ty && b->y0 <= a->y1 + ty) {
+                int ra = par[ci], rb = par[cj], t;
+                if (ra != rb) { for (t = 0; t < (int)cn; t++) if (par[t] == rb) par[t] = ra; }
+            }
+        }
+    for (ci = 0; ci < cn; ci++) {
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, amax = 0.0f;
+        UiPlace *p = &g_uiPlace[cand[ci]];
+        for (cj = 0; cj < cn; cj++) {
+            const GlRun *r = &g_runs[cand[cj]];
+            float ar = (r->x1 - r->x0) * (r->y1 - r->y0);
+            if (par[cj] == par[ci] && ar > amax) amax = ar;
+        }
+        for (cj = 0; cj < cn; cj++) {
+            const GlRun *r = &g_runs[cand[cj]];
+            if (par[cj] != par[ci] || (r->x1 - r->x0) * (r->y1 - r->y0) < 0.25f * amax) continue;
+            if (r->x0 < x0) x0 = r->x0;
+            if (r->y0 < y0) y0 = r->y0;
+            if (r->x1 > x1) x1 = r->x1;
+            if (r->y1 > y1) y1 = r->y1;
+        }
+        ui_place(p, x0, y0, x1, y1, W, H);
+    }
+}
+
+static void ui_draw_begin(unsigned i, float W, float H)
+{
+    const GlRun *r = &g_runs[i];
+    GlVert *uv = &g_verts[r->first];
+    unsigned uk, un = (unsigned)r->count;
+    float fx, cx, cy, sx, sy, rx = 1.0f, ry = 1.0f;
+    int top, hud = 1;
+
+    g_uiKeepN = 0;
+    if (!u9gl_ui_active() || !un || !interface_mark(r, W, H) || ui_as_drawn(r, W, H)) return;
+    if (un > g_uiKeepCap) {
+        unsigned cap = un + 1024u;
+        float (*k)[2] = realloc(g_uiKeep, cap * sizeof *k);
+        if (!k) return;
+        g_uiKeep = k;
+        g_uiKeepCap = cap;
+    }
+    for (uk = 0; uk < un; uk++) { g_uiKeep[uk][0] = uv[uk].x; g_uiKeep[uk][1] = uv[uk].y; }
+    g_uiKeepN = un;
+
+    if (cursor_run(r, W, H)) {
+        float ccx = r->texId == 1900 ? (r->x0 + r->x1) * 0.5f : r->x0 + 2.0f;
+        float ccy = r->texId == 1900 ? (r->y0 + r->y1) * 0.5f : r->y0 + 2.0f;
+        float tx = ccx, ty = ccy;
+        if (u9gl_mousemap_last_hit() && !u9gl_mousemap_pointer(&tx, &ty))
+            ui_fwd_boxes(g_uiBoxPrev, g_uiBoxPrevN, &tx, &ty);
+        for (uk = 0; uk < un; uk++) { uv[uk].x += tx - ccx; uv[uk].y += ty - ccy; }
+        if (u9gl_ui_diag_on() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+            float px = -1.0f, py = -1.0f;
+            u9gl_mousemap_pointer(&px, &py);
+            u9gl_ui_diag_count();
+            u9log_line("UIMOUSE frame %u cursor%s engine %.0f,%.0f drawn %.0f,%.0f pointer %.0f,%.0f"
+                       " (engine px; last hit %d, drag %d; tex %d, %u vertices, %.0fx%.0f grid%s)",
+                       g_uiFrame, r->texId == 1900 ? " (reticle)" : "",
+                       (double)ccx, (double)ccy, (double)tx, (double)ty, (double)px, (double)py,
+                       u9gl_mousemap_last_hit(), u9gl_mousemap_dragging(), r->texId, (unsigned)r->count,
+                       (double)run_gw(r, W), (double)run_gh(r, H),
+                       cursor_run(r, W, H) == 2 ? ", found by position" : "");
+        }
+        return;
+    }
+
+    fx = ui_squeeze(W, H);
+    cx = sx = W * 0.5f; cy = sy = H * 0.5f;
+    top = (r->y0 + r->y1) * 0.5f < H * 0.5f;
+    if (g_uiPlace && i < g_uiPlaceCap && !g_uiPlace[i].hud) {
+        const UiPlace *p = &g_uiPlace[i];
+        hud = 0; cx = p->cx; cy = p->cy; sx = p->sx; sy = p->sy; rx = p->rx; ry = p->ry;
+    }
+    if (g_uiBoxN < UI_BOX_MAX && (hud || !g_uiPlace[i].held)) {
+        UiBox *b = &g_uiBox[g_uiBoxN++];
+        float xa = r->x0, xb = r->x1, ya = r->y0, yb = r->y1;
+        ui_fwd(cx, cy, sx, sy, fx, &xa, &ya);
+        ui_fwd(cx, cy, sx, sy, fx, &xb, &yb);
+        b->x0 = xa < xb ? xa : xb; b->x1 = xa < xb ? xb : xa;
+        b->y0 = ya < yb ? ya : yb; b->y1 = ya < yb ? yb : ya;
+        b->ox0 = r->x0; b->oy0 = r->y0; b->ox1 = r->x1; b->oy1 = r->y1;
+        b->fx = fx; b->cx = cx; b->cy = cy; b->sx = sx; b->sy = sy;
+        b->rx = rx; b->ry = ry; b->hud = hud; b->top = top;
+        b->widget = 0; b->wx = b->wy = 0;
+        if (!hud && g_uiPlace[i].win) {
+            const U9UiLayer *w = &g_uiLayer[g_uiPlace[i].win - 1];
+            b->widget = w->widget; b->wx = (int)w->x; b->wy = (int)w->y;
+        }
+        b->tex = 0; b->ntri = 0;
+        if (hud && r->texId >= 0 && un <= 12 && ui_mask(r->glTex)) {
+            unsigned t, c;
+            b->tex = r->glTex;
+            for (t = 0; t + 2 < un; t += 3, b->ntri++)
+                for (c = 0; c < 3; c++) {
+                    const GlVert *gv = &uv[t + c];
+                    float q = gv->q != 0.0f ? gv->q : 1.0f;
+                    b->tri[b->ntri][c][0] = gv->x; b->tri[b->ntri][c][1] = gv->y;
+                    b->tri[b->ntri][c][2] = gv->sq / q; b->tri[b->ntri][c][3] = gv->tq / q;
+                }
+        }
+    }
+    for (uk = 0; uk < un; uk++)
+        ui_fwd(cx, cy, sx, sy, fx, &uv[uk].x, &uv[uk].y);
+}
+
+static void ui_draw_end(unsigned i)
+{
+    GlVert *uv = &g_verts[g_runs[i].first];
+    unsigned uk;
+    for (uk = 0; uk < g_uiKeepN; uk++) { uv[uk].x = g_uiKeep[uk][0]; uv[uk].y = g_uiKeep[uk][1]; }
+    g_uiKeepN = 0;
+}
+
 static int moon_phase(int texId)
 {
     static const short MOON[] = { 4840, 4956, 6129, 6131, 6132, 6149, 6150, 6151,
@@ -1711,6 +2347,34 @@ void u9gl_wbuf_end(void);
 
 static U9FrameView g_view;
 
+unsigned u9gl_tex_changes(void);
+typedef struct { int mn, mg; float an; signed char wS, wT; } TexSt;
+#define TEXST_N 8192
+static TexSt    g_texSt[TEXST_N];
+static unsigned g_texStChanges = ~0u;
+static int      g_stTex2d, g_stTexEnv, g_stDepthTest, g_stDepthMask, g_stBlendAdd, g_stAlphaTest;
+static int      g_stExact, g_stBloomMask;
+static float    g_stAlphaRef;
+
+static void gl_state_forget(void)
+{
+    g_stTex2d = g_stTexEnv = g_stDepthTest = g_stDepthMask = g_stBlendAdd = g_stAlphaTest = -1;
+    g_stExact = g_stBloomMask = -1;
+    g_stAlphaRef = -1.0f;
+}
+
+static TexSt *texst_for(GLuint tex, TexSt *scratch)
+{
+    unsigned c = u9gl_tex_changes();
+    if (c != g_texStChanges) {
+        memset(g_texSt, 0xFF, sizeof g_texSt);
+        g_texStChanges = c;
+    }
+    if (tex < TEXST_N) return &g_texSt[tex];
+    memset(scratch, 0xFF, sizeof *scratch);
+    return scratch;
+}
+
 int u9gl_frame_view(U9FrameView *out)
 {
     if (!g_view.valid) return 0;
@@ -1757,10 +2421,16 @@ int u9gl_sheet_measure(int (*listed)(int texId), float lo[3], float hi[3], float
     return 1;
 }
 
-unsigned u9gl_casters(void (*fn)(void *ctx, unsigned first, unsigned count, unsigned glTex, int cutout),
-                      void *ctx)
+static unsigned      g_casterIdx[U9GL_MAX_RUNS];
+static unsigned      g_casterN;
+static unsigned      g_casterBfIdx[U9GL_BF_RUNS], g_casterBfTex[U9GL_BF_RUNS];
+static unsigned char g_casterBfCut[U9GL_BF_RUNS];
+static unsigned      g_casterBfN;
+
+static void caster_list_build(void)
 {
-    unsigned i, n = 0;
+    unsigned i;
+    g_casterN = 0;
     for (i = 0; i < g_lastRunCount; i++) {
         const GlRun *r = &g_lastRuns[i];
         if (!r->count || !r->depthWrite || r->blendAdd || r->deferred == 2 || r->src == 34 ||
@@ -1769,10 +2439,9 @@ unsigned u9gl_casters(void (*fn)(void *ctx, unsigned first, unsigned count, unsi
             r->texId == U9TEX_WATER ||
             near_ui(r))
             continue;
-        g_casterAnim = r->anim;
-        fn(ctx, r->first, r->count, r->glTex, r->alphaTest || r->chroma);
-        n++;
+        g_casterIdx[g_casterN++] = i;
     }
+    g_casterBfN = 0;
     for (i = 0; i < g_lastBfRunCount; i++) {
         const GlRun *r = &g_lastBfRuns[i];
         unsigned tex = 0, j;
@@ -1785,11 +2454,34 @@ unsigned u9gl_casters(void (*fn)(void *ctx, unsigned first, unsigned count, unsi
         if (cut)
             for (j = 0; j < g_lastRunCount && !tex; j++)
                 if (g_lastRuns[j].texId == r->texId && g_lastRuns[j].texId2 == r->texId2) tex = g_lastRuns[j].glTex;
+        g_casterBfIdx[g_casterBfN] = i;
+        g_casterBfTex[g_casterBfN] = tex;
+        g_casterBfCut[g_casterBfN++] = (unsigned char)cut;
+    }
+}
+
+unsigned u9gl_casters(void (*fn)(void *ctx, unsigned first, unsigned count, unsigned glTex, int cutout),
+                      void *ctx)
+{
+    unsigned k, n = 0;
+    U9B_COUNT(U9B_CASTER_WALKS, 1);
+    for (k = 0; k < g_casterN; k++) {
+        const GlRun *r = &g_lastRuns[g_casterIdx[k]];
         g_casterAnim = r->anim;
-        fn(ctx, r->first, r->count, tex, cut);
+        g_casterTexId = r->texId;
+        fn(ctx, r->first, r->count, r->glTex, r->alphaTest || r->chroma);
+        n++;
+    }
+    for (k = 0; k < g_casterBfN; k++) {
+        const GlRun *r = &g_lastBfRuns[g_casterBfIdx[k]];
+        g_casterAnim = r->anim;
+        g_casterTexId = r->texId;
+        fn(ctx, r->first, r->count, g_casterBfTex[k], g_casterBfCut[k]);
         n++;
     }
     g_casterAnim = 0;
+    g_casterTexId = -1;
+    U9B_COUNT(U9B_CASTER_RUNS, n);
     return n;
 }
 
@@ -2253,6 +2945,15 @@ static void capture_view(unsigned engineW, unsigned engineH, int vx, int vy, int
     g_view.cx = *(const float *)(cam + U9_CAM_CENTRE_X);
     g_view.cy = *(const float *)(cam + U9_CAM_CENTRE_Y);
     memcpy(g_view.m, cam + U9_CAM_TO_WORLD, sizeof g_view.m);
+    {
+        int k;
+        for (k = 0; k < 3; k++) {
+            const float *mk = &g_view.m[k * 4];
+            g_view.wa[k] = mk[0] / g_view.sx;
+            g_view.wb[k] = -mk[2] / g_view.sy;
+            g_view.wc[k] = mk[1] - mk[0] * g_view.cx / g_view.sx + mk[2] * g_view.cy / g_view.sy;
+        }
+    }
     g_view.depthMode = mode;
     g_view.zRef = U9GL_Z_REF;
     g_view.zFar = active_far();
@@ -2315,6 +3016,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
     unsigned i;
 
     g_view.valid = 0;
+    u9q_region(g_verts, (unsigned)sizeof g_vertsA);
 
     read_switches();
     fog_report();
@@ -2372,11 +3074,9 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
 
         if (!g_fogBProbed) {
             g_fogBProbed = 1;
-            g_fogCoordPointer = (FogCoordPointerFn)(void *)
-                wglGetProcAddress("glFogCoordPointerEXT");
+            g_fogCoordPointer = (FogCoordPointerFn)u9gl_getproc("glFogCoordPointerEXT");
             if (!g_fogCoordPointer)
-                g_fogCoordPointer = (FogCoordPointerFn)(void *)
-                    wglGetProcAddress("glFogCoordPointer");
+                g_fogCoordPointer = (FogCoordPointerFn)u9gl_getproc("glFogCoordPointer");
             u9log_line("GLFOG B fog-coord entry point %s",
                        g_fogCoordPointer ? "present - table fog available"
                                          : "MISSING - table fog stays off");
@@ -2404,6 +3104,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
         static unsigned order[U9GL_MAX_RUNS];
         unsigned n = 0, a, ep, maxEpoch = 0;
         unsigned drawn = 0;
+        float alphaRefNow;
         int noUi = u9shot_pending();
         draw_watch();
         if (g_depthMode == 2 && g_useDepth) {
@@ -2419,6 +3120,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
         capture_view(engineW, engineH, vx, vy, vw, vh, wbuf ? 2 : g_depthMode);
         book_scan(engineW, engineH);
         wash_scan((float)engineW, (float)engineH);
+        ui_layout((float)engineW, (float)engineH);
         for (i = 0; i < g_runCount; i++)
             if (g_runs[i].count && g_runs[i].epoch > maxEpoch)
                 maxEpoch = g_runs[i].epoch;
@@ -2426,6 +3128,8 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
         sort_order_log();
         g_slMovedLast = g_slMoved;
         g_slMoved = 0;
+        gl_state_forget();
+        alphaRefNow = (float)u9cfg_int("alpha_ref", 128) / 255.0f;
         for (ep = 0; ep <= maxEpoch; ep++)
         for (pass = 0; pass < 3; pass++) {
         n = 0;
@@ -2464,55 +3168,70 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                     note_untextured(g_runs[i].texId, g_runs[i].texId2,
                                     g_runs[i].texFmt);
                 if (tex) {
-                    glEnable(GL_TEXTURE_2D);
+                    TexSt scratch, *ts = texst_for(tex, &scratch);
+                    if (g_stTex2d != 1) { U9B_COUNT(U9B_STATE_CALLS, 1); glEnable(GL_TEXTURE_2D); g_stTex2d = 1; }
                     glBindTexture(GL_TEXTURE_2D, tex);
-                    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+                    if (g_stTexEnv != 1) { U9B_COUNT(U9B_STATE_CALLS, 1); glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); g_stTexEnv = 1; }
                     {
                         int pt = (g_pointMode == 2) ? 1 :
                                  (g_pointMode == 0) ? 0 : g_runs[i].pointFilter;
                         GLint f = pt ? GL_NEAREST : GL_LINEAR;
                         GLint mn = pt ? GL_NEAREST : u9gl_min_filter();
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mn);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+                        if (ts->mn != mn) { U9B_COUNT(U9B_STATE_CALLS, 1); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mn); ts->mn = mn; }
+                        if (ts->mg != f)  { U9B_COUNT(U9B_STATE_CALLS, 1); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f); ts->mg = f; }
                         {
                             float an = u9gl_anisotropy();
-                            if (an > 1.0f)
-                                glTexParameterf(GL_TEXTURE_2D,
-                                                0x84FE ,
-                                                pt ? 1.0f : an);
+                            if (an > 1.0f) {
+                                float want = pt ? 1.0f : an;
+                                if (ts->an != want) { U9B_COUNT(U9B_STATE_CALLS, 1);
+                                    glTexParameterf(GL_TEXTURE_2D, 0x84FE , want);
+                                    ts->an = want;
+                                }
+                            }
                         }
                     }
                     if (g_useClamp) {
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                                        g_runs[i].clampS ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                                        g_runs[i].clampT ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                        signed char wS = g_runs[i].clampS ? 1 : 0, wT = g_runs[i].clampT ? 1 : 0;
+                        if (ts->wS != wS) { U9B_COUNT(U9B_STATE_CALLS, 1);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wS ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                            ts->wS = wS;
+                        }
+                        if (ts->wT != wT) { U9B_COUNT(U9B_STATE_CALLS, 1);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wT ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                            ts->wT = wT;
+                        }
                     }
                 } else {
-                    glDisable(GL_TEXTURE_2D);
+                    if (g_stTex2d != 0) { U9B_COUNT(U9B_STATE_CALLS, 1); glDisable(GL_TEXTURE_2D); g_stTex2d = 0; }
                 }
             }
-            if (g_useDepth) glEnable(GL_DEPTH_TEST);
-            else            glDisable(GL_DEPTH_TEST);
+            if (g_stDepthTest != (g_useDepth ? 1 : 0)) { U9B_COUNT(U9B_STATE_CALLS, 1);
+                g_stDepthTest = g_useDepth ? 1 : 0;
+                if (g_useDepth) glEnable(GL_DEPTH_TEST);
+                else            glDisable(GL_DEPTH_TEST);
+            }
             {
                 int dw = g_runs[i].depthWrite && g_useDepth &&
                          !g_runs[i].blendAdd &&
                          !g_runs[i].deferred &&
                          !(g_runs[i].texFmt == 0x02 && !u9glpost_effect_depth_write() &&
                            g_runs[i].src != 34 && g_runs[i].zMin > 10.0f && !near_ui(&g_runs[i]));
-                glDepthMask(dw ? GL_TRUE : GL_FALSE);
+                int ui = wbuf && interface_mark(&g_runs[i], (float)engineW, (float)engineH);
+                int ex = dw || ui;
+                if (g_stDepthMask != dw) { U9B_COUNT(U9B_STATE_CALLS, 1); g_stDepthMask = dw; glDepthMask(dw ? GL_TRUE : GL_FALSE); }
                 if (wbuf) u9gl_wbuf_slack(!dw);
-                u9glpost_exact_mask(dw || (wbuf && interface_mark(&g_runs[i], (float)engineW, (float)engineH)));
-                u9glpost_bloom_mask(!(wbuf && interface_mark(&g_runs[i], (float)engineW, (float)engineH)));
+                if (g_stExact != ex) { U9B_COUNT(U9B_STATE_CALLS, 1); g_stExact = ex; u9glpost_exact_mask(ex); }
+                if (g_stBloomMask != !ui) { U9B_COUNT(U9B_STATE_CALLS, 1); g_stBloomMask = !ui; u9glpost_bloom_mask(!ui); }
             }
-            glBlendFunc(GL_SRC_ALPHA,
-                        g_runs[i].blendAdd ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+            if (g_stBlendAdd != (g_runs[i].blendAdd ? 1 : 0)) { U9B_COUNT(U9B_STATE_CALLS, 1);
+                g_stBlendAdd = g_runs[i].blendAdd ? 1 : 0;
+                glBlendFunc(GL_SRC_ALPHA, g_stBlendAdd ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+            }
             if (g_runs[i].alphaTest || g_runs[i].chroma) {
-                glEnable(GL_ALPHA_TEST);
-                glAlphaFunc(GL_GREATER,
-                            (float)u9cfg_int("alpha_ref", 128) / 255.0f);
+                if (g_stAlphaTest != 1) { U9B_COUNT(U9B_STATE_CALLS, 1); glEnable(GL_ALPHA_TEST); g_stAlphaTest = 1; }
+                if (g_stAlphaRef != alphaRefNow) { U9B_COUNT(U9B_STATE_CALLS, 1); glAlphaFunc(GL_GREATER, alphaRefNow); g_stAlphaRef = alphaRefNow; }
             } else {
-                glDisable(GL_ALPHA_TEST);
+                if (g_stAlphaTest != 0) { U9B_COUNT(U9B_STATE_CALLS, 1); glDisable(GL_ALPHA_TEST); g_stAlphaTest = 0; }
             }
             if (g_fogBActive && g_fogCoordPointer &&
                 (g_runs[i].deferred == 2) != fogBlack) {
@@ -2543,7 +3262,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                 u9gl_wbuf_rune(rmask, tint);
             }
             if (wbuf) u9gl_wbuf_selflit(u9lava_is(g_runs[i].texId) && u9lava_glows());
-            if (wbuf) u9gl_wbuf_anim(g_runs[i].anim);
+            if (wbuf) u9gl_wbuf_anim(g_runs[i].anim & 1);
             if (wbuf) u9gl_wbuf_jitter(!interface_run(&g_runs[i]));
             if (wbuf) u9gl_wbuf_ui(!interface_mark(&g_runs[i], (float)engineW, (float)engineH) ? 0
                                    : g_runs[i].depthWrite && g_useDepth && !g_runs[i].blendAdd && !g_runs[i].deferred
@@ -2553,11 +3272,11 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                          (u9lava_is(g_runs[i].texId) && u9lava_glows()) ||
                          moon_disc(g_runs[i].texId)))
                 u9gl_wbuf_run(g_runs[i].glTex != 0, g_runs[i].alphaTest || g_runs[i].chroma,
-                              (float)u9cfg_int("alpha_ref", 128) / 255.0f, 0, 1, bloom, 0.0f);
+                              alphaRefNow, 0, 1, bloom, 0.0f);
             else if (wbuf)
                 u9gl_wbuf_run(g_runs[i].glTex != 0,
                               g_runs[i].alphaTest || g_runs[i].chroma,
-                              (float)u9cfg_int("alpha_ref", 128) / 255.0f,
+                              alphaRefNow,
                               g_runs[i].depthWrite && g_useDepth && !g_runs[i].blendAdd &&
                               g_runs[i].deferred != 2 &&
                               g_runs[i].texId != U9TEX_BLOB_SHADOW &&
@@ -2579,8 +3298,15 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
                         keep[k] = gv[k].rgba[3];
                         gv[k].rgba[3] = (unsigned char)(a > 255u ? 255u : a);
                     }
-                glDrawArrays(GL_TRIANGLES, (GLint)g_runs[i].first,
-                             (GLsizei)g_runs[i].count);
+                ui_draw_begin(i, (float)engineW, (float)engineH);
+                {
+                    int moved = gs != 100 || g_uiKeepN;
+                    if (moved) u9q_stable_off();
+                    glDrawArrays(GL_TRIANGLES, (GLint)g_runs[i].first,
+                                 (GLsizei)g_runs[i].count);
+                    if (moved) u9q_stable_on();
+                }
+                ui_draw_end(i);
                 if (gs != 100)
                     for (k = 0; k < n; k++) gv[k].rgba[3] = keep[k];
             }
@@ -2734,6 +3460,7 @@ void u9gl_flush_frame(unsigned engineW, unsigned engineH)
     g_lastBfTris = g_bfCount / 3;
     g_lastBfRunCount = g_bfRunCount;
     memcpy(g_lastBfRuns, g_bfRuns, g_bfRunCount * sizeof(GlRun));
+    caster_list_build();
     g_bfCount = g_bfRunCount = 0;
     u9gl_anim_draw_frame_end();
     g_u9Anim = 0;
@@ -2789,6 +3516,7 @@ void u9gl_discard_frame(void)
     g_lastBfTris = g_bfCount / 3;
     g_lastBfRunCount = g_bfRunCount;
     memcpy(g_lastBfRuns, g_bfRuns, g_bfRunCount * sizeof(GlRun));
+    caster_list_build();
     g_bfCount = g_bfRunCount = 0;
     u9gl_anim_draw_frame_end();
     g_u9Anim = 0;

@@ -7,7 +7,8 @@
 #include "console.h"
 #include "snapmode.h"
 #include "keys.h"
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <stdint.h>
 
 #include "../../addresses.h"
@@ -16,6 +17,9 @@
 #include "../common/u9time.h"
 #include "glbackground.h"
 #include "glmousemap.h"
+#include "bench.h"
+#include "daytime.h"
+#include "../common/perfclock.h"
 
 static HWND  g_wnd;
 static HDC   g_dc;
@@ -192,6 +196,7 @@ static void release_cursor(const char *why);
 
 void u9gl_context_destroy(void)
 {
+    u9q_acquire();
     u9glpost_release();
     if (g_rc) { wglMakeCurrent(NULL, NULL); wglDeleteContext(g_rc); g_rc = NULL; }
     if (g_dc) { ReleaseDC(g_wnd, g_dc); g_dc = NULL; }
@@ -603,6 +608,7 @@ static int u9gl_activate_surface(void)
     } else {
         SetWindowPos(g_wnd, HWND_TOP, 0, 0, w, h, SWP_SHOWWINDOW);
     }
+    u9q_acquire();
     if (!wglMakeCurrent(g_dc, g_rc)) {
         u9log_line("GLREND wglMakeCurrent failed, err=%lu", GetLastError());
         return 0;
@@ -935,11 +941,30 @@ static void confine_cursor(void)
     g_clipOn = 1;
 }
 
+static volatile LONG g_errState;
+static unsigned g_errCode, g_errRuns, g_errDropped;
+static int      g_errFrame;
+static float    g_errZMin, g_errZMax;
+static void probe_read_error(unsigned long unused)
+{
+    (void)unused;
+    g_errCode = (unsigned)u9gl_real.GetError();
+    InterlockedExchange(&g_errState, 2);
+}
+static void probe_log_error(void)
+{
+    if (g_errState != 2) return;
+    u9log_line("GLREND frame %d presented, glGetError=0x%04X, runs=%u dropped=%u z=%.3f..%.3f",
+               g_errFrame, g_errCode, g_errRuns, g_errDropped, (double)g_errZMin, (double)g_errZMax);
+    InterlockedExchange(&g_errState, 0);
+}
+
 int u9gl_own_present(void *self)
 {
     if (!self || self != g_boundRenderer || !g_rc)
         return 0;
 
+    u9bench_present_enter();
     resolve_takeover();
     poll_toggle();
     poll_mark();
@@ -1010,16 +1035,23 @@ int u9gl_own_present(void *self)
     {
         int hold = u9cfg_int("hold_context", 1);
         if (!hold) wglMakeCurrent(g_dc, g_rc);
+        u9q_record_install();
 
         if (u9cfg_int("frame_work", 1)) {
+            uint64_t bt = u9perf_now();
             u9gl_flush_frame(*(unsigned *)((char *)self + U9_OFF_WIDTH),
                              *(unsigned *)((char *)self + U9_OFF_HEIGHT));
+            u9bench_add(U9B_SEC_FLUSH, u9perf_now() - bt);
+            bt = u9perf_now();
             u9shot_before_post();
             u9glpost_end(g_surfW, g_surfH);
             u9shot_after_post(g_surfW, g_surfH);
+            u9bench_add(U9B_SEC_POST, u9perf_now() - bt);
+            bt = u9perf_now();
             u9metrics_overlay(g_surfW, g_surfH);
             u9console_draw(g_surfW, g_surfH);
             u9snapmode_frame(g_surfW, g_surfH);
+            u9bench_add(U9B_SEC_OVERLAY, u9perf_now() - bt);
         }
         u9glpost_end(g_surfW, g_surfH);
 
@@ -1028,23 +1060,33 @@ int u9gl_own_present(void *self)
 
     u9gl_dump_poll(g_glFrames);
     u9selfsample_poll();
-    if (u9cfg_int("present", 1)) {
+    u9bench_before_swap(g_surfW, g_surfH, g_frameW, g_frameH, g_detached);
+    if (u9q_record_frame_end((unsigned)g_glFrames, u9cfg_int("present", 1))) {
+        u9metrics_present(1);
+    } else if (u9cfg_int("present", 1)) {
+        uint64_t bt = u9perf_now();
         BOOL swapped = SwapBuffers(g_dc);
+        u9bench_add(U9B_SEC_SWAP, u9perf_now() - bt);
         u9metrics_present(swapped ? 1 : 0);
     }
+    u9gl_verts_frame_done();
     u9metrics_frame_end();
     u9telemetry_frame_end();
 
     if (g_glFrames < 3 || (g_glFrames % 300) == 0) {
-        GLenum   err = glGetError();
         unsigned tris, runs, dropped;
         float    zMin, zMax;
         u9gl_raster_stats(&tris, &runs, &dropped, &zMin, &zMax);
-        u9log_line("GLREND frame %d presented, glGetError=0x%04X, "
-                   "runs=%u dropped=%u z=%.3f..%.3f",
-                   g_glFrames, (unsigned)err, runs, dropped, zMin, zMax);
+        g_errRuns = runs; g_errDropped = dropped; g_errZMin = zMin; g_errZMax = zMax;
+        g_errFrame = g_glFrames;
+        u9q_call(probe_read_error, 0);
+        if (!u9q_recording()) probe_log_error();
+    } else if (g_errState == 2) {
+        probe_log_error();
     }
     g_glFrames++;
+    u9bench_present_exit();
+    u9daytime_frame();
     return g_detached ? 0 : 1;
 }
 
@@ -1056,6 +1098,41 @@ int u9gl_own_present(void *self)
 static unsigned g_dumpSeq;
 
 void u9feed_glide_calls_report(const char *when);
+
+int u9gl_dump_frame_to(const char *path)
+{
+    int w = g_surfW, h = g_surfH;
+    unsigned rowBytes, dataBytes, fileSize;
+    unsigned char *px, hdr[54];
+    HANDLE f;
+    DWORD wrote;
+    int ok = 0;
+    if (!g_rc || w <= 0 || h <= 0) return 0;
+    rowBytes  = ((unsigned)w * 3u + 3u) & ~3u;
+    dataBytes = rowBytes * (unsigned)h;
+    px = (unsigned char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dataBytes);
+    if (!px) return 0;
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, w, h, GL_BGR_EXT, GL_UNSIGNED_BYTE, px);
+    fileSize = 54u + dataBytes;
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    *(unsigned *)(hdr + 2)  = fileSize;
+    *(unsigned *)(hdr + 10) = 54;
+    *(unsigned *)(hdr + 14) = 40;
+    *(int *)(hdr + 18)      = w;
+    *(int *)(hdr + 22)      = h;
+    *(unsigned short *)(hdr + 26) = 1;
+    *(unsigned short *)(hdr + 28) = 24;
+    *(unsigned *)(hdr + 34) = dataBytes;
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        ok = WriteFile(f, hdr, sizeof(hdr), &wrote, NULL) && WriteFile(f, px, dataBytes, &wrote, NULL);
+        CloseHandle(f);
+    }
+    HeapFree(GetProcessHeap(), 0, px);
+    return ok;
+}
 
 void u9gl_dump_frame(const char *why)
 {

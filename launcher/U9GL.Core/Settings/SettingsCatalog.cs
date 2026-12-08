@@ -12,6 +12,8 @@ public sealed record SettingReset(string Key, string Value, Version Before, stri
 
 public sealed record SettingChoice(string Label, IReadOnlyDictionary<string, string> Values, LedgerStatus Status, string Note = "");
 
+public sealed record SettingRange(int Min, int Max, string Unit);
+
 public sealed record SettingDefinition(
     string Id,
     SettingPage Page,
@@ -25,6 +27,8 @@ public sealed record SettingDefinition(
     bool OnlyValue = false)
 {
     public string? Group { get; init; }
+
+    public SettingRange? Range { get; init; }
 
     public SettingChoice Default => Choices.First(c => c.Label == DefaultLabel);
 
@@ -89,8 +93,10 @@ public static class SettingsCatalog
         new(label, new Dictionary<string, string>
             { ["pack_capacity"] = capacity, ["free_placement"] = free, ["icon_pixel_hit"] = free }, status);
 
+    public static SettingChoice ResolutionChoice(int width, int height) => Resolution(width, height);
+
     private static SettingChoice Resolution(int width, int height) =>
-        Pair($"{width} × {height}", "GameScreenWidth", width.ToString(), "GameScreenHeight", height.ToString(), LedgerStatus.Works);
+        Pair(ScreenShape.Label(width, height), "GameScreenWidth", width.ToString(), "GameScreenHeight", height.ToString(), LedgerStatus.Works);
 
     public const string StockCrashReturns = "the stock crash returns";
 
@@ -132,11 +138,14 @@ public static class SettingsCatalog
         return
         [
             new("resolution", SettingPage.Display, "Resolution",
-                "The size the game draws at. The window fits it to the monitor; a 16:9 size fills a 16:9 monitor.",
+                "The size the game draws at. The window fits it to the monitor; a size of the monitor's own "
+                + "shape fills it. The monitor's own size is marked and listed first.",
                 [Game("GameScreenWidth"), Game("GameScreenHeight")],
-                [Resolution(640, 480), Resolution(800, 600), Resolution(856, 480), Resolution(1024, 768),
-                 Resolution(1280, 720), Resolution(1600, 1200), Resolution(1920, 1080)],
-                "640 × 480", CustomStatus: Works),
+                [Resolution(640, 480), Resolution(800, 600), Resolution(1024, 768), Resolution(1600, 1200),
+                 Resolution(856, 480), Resolution(1280, 720), Resolution(1920, 1080),
+                 Resolution(2560, 1080), Resolution(3440, 1440), Resolution(3840, 1600), Resolution(5120, 2160),
+                 Resolution(3840, 1080), Resolution(5120, 1440)],
+                ScreenShape.Label(640, 480), CustomStatus: Works),
 
             new("window-size", SettingPage.Display, "Window",
                 "How big the game's window is.",
@@ -190,6 +199,15 @@ public static class SettingsCatalog
                  One("Whole game", "wide_view", "2", Works)],
                 "Whole game"),
 
+            new("ui-unstretch", SettingPage.Display, "Interface on wide screens",
+                "Wider than 4:3, the original stretches the interface across the screen. Keep shape "
+                + "draws it in its 4:3 proportions: the belt and bars in the middle, the bag and "
+                + "inventory where you drag them. The journal stays full-screen.",
+                [U9gl("ui_unstretch")],
+                [One("Stretched (the original)", "ui_unstretch", "0", Works),
+                 One("Keep shape", "ui_unstretch", "1", Works)],
+                "Stretched (the original)"),
+
             new("post-pass", SettingPage.Graphics, "Enhanced graphics",
                 "Draws each frame offscreen and finishes it in a second pass. Lamp light, shadows, the "
                 + "night look and game brightness all need it; Off is the original picture.",
@@ -206,6 +224,47 @@ public static class SettingsCatalog
                 [Pair("On", "gl_light_pools", "1", "gl_light_shadows", "1", Partial),
                  Pair("Off (the original)", "gl_light_pools", "0", "gl_light_shadows", "0", Works)],
                 "On") { Group = "Light and shadow" },
+
+            new("avatar-own-shadow", SettingPage.Graphics, "Avatar's shadow from his lantern",
+                "The Avatar casts a soft, faint shadow from the lantern or torch he carries. Off, he casts "
+                + "none from it; lamps and the sun still cast his shadow.",
+                [U9gl("gl_light_shadow_avatar")],
+                [One("On", "gl_light_shadow_avatar", "1", Works),
+                 One("Off", "gl_light_shadow_avatar", "0", Works)],
+                "On") { Group = "Light and shadow" },
+
+            new("lamp-smooth", SettingPage.Graphics, "Lamp light smoothing",
+                "How far lamps, torches and your lantern smooth their light across rock and other low, "
+                + "faceted surfaces, in game units. 0 lights each facet on its own, which shows hard edges, "
+                + "most of all in dungeons.",
+                [U9gl("gl_light_smooth")],
+                [One("48", "gl_light_smooth", "48", Works),
+                 One("0 (hard facets)", "gl_light_smooth", "0", Works)],
+                "48", CustomStatus: Works) { Group = "Light and shadow", Range = new(0, 256, "units") },
+
+            new("lamp-smooth-blend", SettingPage.Graphics, "Lamp light edge",
+                "How gently a surface turning away from a lamp loses its light, in percent. 0 cuts it off "
+                + "where the surface turns edge-on; past 100, surfaces turned away keep some light.",
+                [U9gl("gl_light_smooth_blend")],
+                [One("100", "gl_light_smooth_blend", "100", Works),
+                 One("0 (cut off)", "gl_light_smooth_blend", "0", Works)],
+                "100", CustomStatus: Works) { Group = "Light and shadow", Range = new(0, 256, "%") },
+
+            new("sun-smooth", SettingPage.Graphics, "Sunlight smoothing",
+                "How far the sun's shading is smoothed across rock, hills and other low, faceted surfaces, "
+                + "in game units. 0 shades each facet on its own, which shows hard edges.",
+                [U9gl("gl_sun_shadow_world_smooth")],
+                [One("64", "gl_sun_shadow_world_smooth", "64", Works),
+                 One("0 (hard facets)", "gl_sun_shadow_world_smooth", "0", Works)],
+                "64", CustomStatus: Works) { Group = "Light and shadow", Range = new(0, 256, "units") },
+
+            new("sun-smooth-blend", SettingPage.Graphics, "Sunlight edge",
+                "How gently a surface turning away from the sun goes into shade, in percent. 0 is the hard "
+                + "edge; larger is softer.",
+                [U9gl("gl_sun_shadow_world_blend")],
+                [One("32", "gl_sun_shadow_world_blend", "32", Works),
+                 One("0 (hard edge)", "gl_sun_shadow_world_blend", "0", Works)],
+                "32", CustomStatus: Works) { Group = "Light and shadow", Range = new(0, 256, "%") },
 
             new("sun-shadows", SettingPage.Graphics, "Sun shadows",
                 "The Avatar, buildings and trees cast shadows away from the sun, which follows the time of day; "
@@ -470,6 +529,15 @@ public static class SettingsCatalog
                  One("On (4 GB)", "large_address", "1", Works)],
                 "On (4 GB)") { Group = "System" },
 
+            new("render-thread", SettingPage.Game, "Render thread",
+                "Draws each frame on a second thread while the game goes on to the next: faster wherever "
+                + "the game is busy, such as towns, castles and the Fire plane. Off draws everything on the "
+                + "game's own thread, as before.",
+                [U9gl("gl_record"), U9gl("gl_render_thread")],
+                [Pair("On", "gl_record", "1", "gl_render_thread", "1", Works),
+                 Pair("Off", "gl_record", "0", "gl_render_thread", "0", Works)],
+                "On") { Group = "System" },
+
             new("screenshot", SettingPage.Game, "Screenshot (Ctrl+P)",
                 "What Ctrl+P saves into the game folder. Print Screen is left to Windows; Ctrl+F9 still "
                 + "saves U9GL's own frame dump.",
@@ -605,6 +673,14 @@ public static class SettingsCatalog
                 + "doors already left half open in a save.",
                 Works,
                 "some doors swing past closed or stay half open, as in the original game"),
+            FixGroup("fix-lever-step", ["fix_lever_step"],
+                "Levers switch with one use",
+                "On a fast machine a lever or switch moves a little and stops, and more clicks do not "
+                + "help. The game moves levers in whole degrees and loses each degree again when it "
+                + "reads the angle back. This rounds that angle and makes every step move at least "
+                + "one degree.",
+                Works,
+                "levers can stop part way on a fast machine, as in the original game"),
             FixGroup("fix-door-portals", ["fix_door_portals"],
                 "Doors close off rooms properly",
                 "The game marks the doorway a shut door stands in as closed, and does not look through "
@@ -665,12 +741,17 @@ public static class SettingsCatalog
                 "Songbirds: perching, flying, when they next sing, and their height.", false),
             Diag("diag_sound_watch", "Sounds",
                 "Every sound played for an object, with who made it. High volume.", false),
+            Diag("diag_sound_check", "Sound crash check",
+                "Watches the game's sound list for a sound it has already freed - the cause of two crashes in its sound code - "
+                + "logs what freed it, and drops that one sound so the game carries on. Quiet.", false, on: "2"),
             Diag("diag_light_watch", "Lights",
                 "The game's lights as they appear, move and go, and the ones nearest the camera every 30 seconds.", false),
             Diag("diag_portal_watch", "Doors and doorways",
                 "Which doorways count as closed, every change, each door's doorway as it swings, and a check that doors and doorways agree.", false),
             Diag("diag_door_watch", "Door swings",
                 "Every step of a door opening and closing - its angle and state - and a note when one stops away from closed.", false),
+            Diag("diag_lever_watch", "Lever pulls",
+                "Each use of a lever or switch, and each step it moves: the angle, the step and the frame time, with a note when a step leaves it where it was.", false),
             Diag("diag_effect_census", "Glows and effects",
                 "Each glow and effect texture drawn, with its colour and where it was; a table when the game quits. "
                 + "The console's post effects lists the current frame's.", false),
@@ -683,6 +764,9 @@ public static class SettingsCatalog
                 "Birds and other flyers that keep trying to move and cannot.", false),
             Diag("diag_bag_watch", "Bags and containers",
                 "Every use of a bag, and every container window opening and closing.", false),
+            Diag("diag_ui_mouse", "Interface mouse",
+                "With the interface kept in shape on a wide screen: every click and drag, where it was mapped "
+                + "to, and the drawn cursor against the real pointer.", false),
             Diag("diag_npc_watch", "NPC table",
                 "Changes to NPCs' levels, health and mana, and every creature spawned. Dumps the table at start and exit.", false),
             Diag("diag_travel_watch", "Map changes",

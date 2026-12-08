@@ -53,6 +53,12 @@ Steam always starts `u9.exe` itself.
 Unzip the new release over the old `u9gl` folder, run `U9GL.exe` and choose **Update** on its
 dashboard. Your settings are kept.
 
+**A slow first start.** The first time the game starts with U9GL, the screen can stay black for
+up to 15 seconds or so right after the game window opens, while your graphics driver builds
+U9GL's lighting shader. It is not a hang; wait and the game carries on. The driver keeps what it
+built, so later starts are quick. It happens once more after a U9GL update that changes the
+lighting, or after you update your graphics driver.
+
 ## Uninstall
 
 **Uninstall** in the dashboard, then delete the `u9gl` folder. Uninstall puts back every

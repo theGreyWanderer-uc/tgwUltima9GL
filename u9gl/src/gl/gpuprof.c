@@ -1,8 +1,9 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include <stdio.h>
 #include <string.h>
 #include "gpuprof.h"
+#include "glqueue.h"
 #include "../common/perfclock.h"
 
 void u9log_line(const char *fmt, ...);
@@ -19,10 +20,12 @@ static GenQueriesFn          fGenQueries;
 static QueryCounterFn        fQueryCounter;
 static GetQueryObjectivFn    fGetQueryObjectiv;
 static GetQueryObjectui64vFn fGetQueryObjectui64v;
+static GetQueryObjectivFn    rGetQueryObjectiv;
+static GetQueryObjectui64vFn rGetQueryObjectui64v;
 
 #define QUERIES (2 + 2 * U9GPU_MAX_REGIONS)
 typedef struct {
-    int      busy;
+    volatile int busy;
     uint64_t frame, issuedQpc, seq;
     uint32_t began, ended;
     GLuint   q[QUERIES];
@@ -55,8 +58,7 @@ const U9GpuState *u9gpu_state(void) { return &g_state; }
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    return (p >= -1 && p <= 3) ? NULL : (void *)p;
+    return u9gl_getproc(name);
 }
 
 static int setup(void)
@@ -73,6 +75,8 @@ static int setup(void)
     fQueryCounter = (QueryCounterFn)gl_proc("glQueryCounter");
     fGetQueryObjectiv = (GetQueryObjectivFn)gl_proc("glGetQueryObjectiv");
     fGetQueryObjectui64v = (GetQueryObjectui64vFn)gl_proc("glGetQueryObjectui64v");
+    rGetQueryObjectiv = (GetQueryObjectivFn)u9gl_getproc_raw("glGetQueryObjectiv");
+    rGetQueryObjectui64v = (GetQueryObjectui64vFn)u9gl_getproc_raw("glGetQueryObjectui64v");
     if (!fGenQueries || !fQueryCounter || !fGetQueryObjectiv || !fGetQueryObjectui64v) {
         u9log_line("GPUPROF off: timer query entry points missing");
         return 0;
@@ -116,14 +120,15 @@ void u9gpu_end(int region)
     g_cur->ended |= 1u << region;
 }
 
-static void collect(void)
+static void collect_with(GetQueryObjectivFn fGetQueryObjectiv, GetQueryObjectui64vFn fGetQueryObjectui64v,
+                         uint64_t upTo)
 {
     Slot *oldest = NULL;
     GLint ready = 0;
     GLuint64_ t0 = 0, t1 = 0, a, b;
     int i;
     for (i = 0; i < U9GPU_RING; i++)
-        if (g_ring[i].busy && &g_ring[i] != g_cur && (!oldest || g_ring[i].seq < oldest->seq)) oldest = &g_ring[i];
+        if (g_ring[i].busy && g_ring[i].seq <= upTo && (!oldest || g_ring[i].seq < oldest->seq)) oldest = &g_ring[i];
     if (!oldest) return;
     fGetQueryObjectiv(oldest->q[1], GL_QUERY_RESULT_AVAILABLE_, &ready);
     if (!ready) return;
@@ -163,11 +168,21 @@ void u9gpu_report(void)
                (unsigned long long)g_state.latest.frame, g_state.latest.frame_ms, n ? regions : " none");
 }
 
+static void collect_played(unsigned long upTo)
+{
+    collect_with(rGetQueryObjectiv, rGetQueryObjectui64v, (uint64_t)upTo);
+}
+
 void u9gpu_frame_end(void)
 {
+    uint64_t upTo = g_seq;
     if (g_cur) {
         fQueryCounter(g_cur->q[1], GL_TIMESTAMP_);
         g_cur = NULL;
     }
-    if (g_state.supported == 1) collect();
+    if (g_state.supported != 1) return;
+    if (u9q_recording() && rGetQueryObjectiv && rGetQueryObjectui64v)
+        u9q_call(collect_played, (unsigned long)upTo);
+    else
+        collect_with(fGetQueryObjectiv, fGetQueryObjectui64v, upTo);
 }

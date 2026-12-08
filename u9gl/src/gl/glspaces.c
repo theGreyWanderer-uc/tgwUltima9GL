@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "../fix/fixmem.h"
+#include "../common/u9time.h"
 #include "glspaces.h"
 
 #define SPACES_MGR      0x00AD1340u
@@ -53,9 +54,11 @@ static int spaces_current(uintptr_t mgr)
 
 static void map_spaces(void)
 {
+    static DWORD emptyAt;
     uintptr_t mgr = readable4(SPACES_MGR) ? rd32(SPACES_MGR) : 0;
     int map = current_map(), s;
     if (map == g_map && g_nSp && spaces_current(mgr)) return;
+    if (map == g_map && !g_nSp && mgr == g_mgr && (LONG)(u9time_now() - emptyAt) < 1000) return;
     if (map == g_map && g_nSp) g_rebuilds++;
     g_map = map;
     g_mgr = mgr;
@@ -77,6 +80,7 @@ static void map_spaces(void)
         g_spLink[g_nSp] = (int)*(const int16_t *)(sp + SP_LINK);
         g_sp[g_nSp++] = sp;
     }
+    if (!g_nSp) emptyAt = u9time_now();
     for (s = 0; s < g_nSp; s++) {
         int j, link = g_spLink[s];
         g_spLink[s] = -1;

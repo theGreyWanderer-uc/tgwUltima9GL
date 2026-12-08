@@ -52,6 +52,7 @@ typedef struct {
     uint64_t t[U9SC_IN_N], runs, drawn, culled;
     unsigned gChoices, gTested, gListed, gChecks, gMismatch;
     unsigned kKept, kMade, kChecks, kMismatch;
+    unsigned gpuUp, gpuFaces;
 } InWin;
 static unsigned g_gPrev[5];
 static unsigned g_kPrev[4];
@@ -231,8 +232,9 @@ static void line(void (*out)(const char *fmt, ...), const char *tag)
             w2->runs / b, w2->drawn / b, w2->culled / b, w2->gChoices,
             w2->gChoices ? (double)w2->gTested / w2->gChoices : 0.0,
             w2->gChoices ? (double)w2->gListed / w2->gChoices : 0.0, w2->gChecks, w2->gMismatch);
-        out("%s lamp choices: %u made, %u kept (the memory the same), %u kept ones checked, %u differed",
-            tag, w2->kMade, w2->kKept, w2->kChecks, w2->kMismatch);
+        out("%s lamp choices: %u made, %u kept (the memory the same), %u kept ones checked, %u differed;"
+            " memory on the GPU %s: sent %u times, %u faces drawn from it",
+            tag, w2->kMade, w2->kKept, w2->kChecks, w2->kMismatch, g_lmGpu ? "on" : "off", w2->gpuUp, w2->gpuFaces);
     }
     u9shadow_mem_census(out, tag[0] == 'S' ? "SHADOWMEM" : tag, g_refusedLast, g_sunMapsLast);
     out("%s memory evicted (the farthest, the memory full) %u this second", tag[0] == 'S' ? "SHADOWMEM" : tag, g_evictLast);
@@ -319,6 +321,11 @@ void u9scost_frame_end(void)
         g_iw.kChecks = g_keepChecks - g_kPrev[2];
         g_iw.kMismatch = g_keepMismatch - g_kPrev[3];
         g_kPrev[0] = g_keepKept; g_kPrev[1] = g_keepMade; g_kPrev[2] = g_keepChecks; g_kPrev[3] = g_keepMismatch;
+        {
+            static unsigned upPrev, facePrev;
+            g_iw.gpuUp = g_lmGpuUploads - upPrev; g_iw.gpuFaces = g_lmGpuFaces - facePrev;
+            upPrev = g_lmGpuUploads; facePrev = g_lmGpuFaces;
+        }
         g_refusedLast = g_memRefused - g_refusedPrev;
         g_refusedPrev = g_memRefused;
         g_sunMapsLast = g_sunBuilds - g_sunBuildsPrev;

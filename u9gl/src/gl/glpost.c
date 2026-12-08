@@ -1,5 +1,6 @@
 #include <windows.h>
-#include <GL/gl.h>
+#include "glapi.h"
+#include "glqueue.h"
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -15,6 +16,7 @@
 #include "../fix/lightwatch.h"
 #include "glspaces.h"
 #include "glshadow.h"
+#include "bench.h"
 #include "glbackface.h"
 #include "glanimdraw.h"
 void u9gl_back_face_stats(unsigned *tris, unsigned *runs, unsigned *dropped, unsigned *polys);
@@ -181,7 +183,11 @@ static float  g_shadowBias = 6.0f;
 static float  g_shadowStrength = 1.0f;
 static float  g_shadowSoft = 0.55f;
 static float  g_shadowSlope = 0.01f;
-static GLint  g_uSh[U9SHADOW_MAX], g_uLsh, g_uShadowK;
+static GLint  g_uSh[U9SHADOW_MAX], g_uLsh, g_uShadowK, g_uOwnSh, g_uPoolSmooth;
+static float  g_poolSmooth = 48.0f, g_poolSmoothBlend = 1.0f;
+static float  g_shadowOwnStrength = 0.5f;
+static int    g_ownAvShadow = 1;
+static float  g_shadowOwnSoft = 20.0f;
 static unsigned g_shadowRec, g_shadowChanges;
 static struct { unsigned rec; float w; int held; } g_sh[U9SHADOW_MAX];
 static unsigned g_shadowHeld;
@@ -264,7 +270,9 @@ static int    g_maxLights = 128;
 static int    g_rank = 1;
 static int    g_fadeMs = 250;
 static unsigned g_capWait, g_fadeIns, g_fadeOuts;
-static GLint  g_uContain, g_uKeepOut, g_uSpt, g_uNsp, g_uLsp;
+static GLint  g_uContain, g_uKeepOut, g_uSpt, g_uNsp, g_uLsp, g_uPortalMargin, g_uOwnIdx, g_uOwnLsp;
+static int    g_ownRoom = 1;
+static float  g_portalMargin = 2.0f;
 static GLuint g_spaceTex;
 static unsigned g_roomLit, g_roomLightsMax, g_outerMax;
 static unsigned g_capLights, g_capRoom, g_capOuter, g_lightsSeenMax;
@@ -314,14 +322,19 @@ static const char *const k_fragment =
     "uniform int   u_nl;\n"
     "uniform int   u_poolDebug;\n"
     "uniform int   u_contain;\n"
+    "uniform float u_portalMargin;\n"
     "uniform int   u_keepOut;\n"
     "uniform sampler2D u_spt;\n"
     "uniform int   u_nsp;\n"
     "uniform vec3  u_tail;\n"
     "uniform vec4  u_lsp[128];\n"
+    "uniform int   u_ownIdx;\n"
+    "uniform vec4  u_ownLsp;\n"
     "uniform vec4  u_lp[128];\n"
     "uniform vec4  u_lc[128];\n"
     "uniform samplerCube u_sh0, u_sh1, u_sh2, u_sh3, u_sh4, u_sh5, u_sh6, u_sh7;\n"
+    "uniform vec2  u_poolSmooth;\n"
+    "uniform vec3  u_ownSh;\n"
     "uniform vec2  u_lsh[128];\n"
     "uniform vec4  u_night;\n"
     "uniform sampler2D u_glow;\n"
@@ -560,6 +573,15 @@ static const char *const k_fragment =
     "    return dot(cross(b - a, X - a), n) >= 0.0 && dot(cross(c - b, X - b), n) >= 0.0 &&\n"
     "           dot(cross(a - c, X - c), n) >= 0.0;\n"
     "}\n"
+    "bool in_quad(vec3 X, vec3 c0, vec3 c1, vec3 c2, vec3 c3, vec3 n) {\n"
+    "    if (u_portalMargin > 0.0) {\n"
+    "        vec3 m = (c0 + c1 + c2 + c3) * 0.25;\n"
+    "        float g = u_portalMargin * 1.4142;\n"
+    "        c0 += normalize(c0 - m) * g; c1 += normalize(c1 - m) * g;\n"
+    "        c2 += normalize(c2 - m) * g; c3 += normalize(c3 - m) * g;\n"
+    "    }\n"
+    "    return in_tri(X, c0, c1, c2, n) || in_tri(X, c0, c2, c3, n);\n"
+    "}\n"
     "bool through(vec3 A, vec3 B, vec3 c0, vec3 c1, vec3 c2, vec3 c3) {\n"
     "    vec3 n = cross(c1 - c0, c3 - c0);\n"
     "    float den = dot(n, B - A);\n"
@@ -567,7 +589,7 @@ static const char *const k_fragment =
     "    float t = dot(n, c0 - A) / den;\n"
     "    if (t < 0.0 || t > 1.0) return false;\n"
     "    vec3 X = A + t * (B - A);\n"
-    "    return in_tri(X, c0, c1, c2, n) || in_tri(X, c0, c2, c3, n);\n"
+    "    return in_quad(X, c0, c1, c2, c3, n);\n"
     "}\n"
     "vec4 spt(float i) {\n"
     "    return texture2D(u_spt, vec2((mod(i, 1024.0) + 0.5) / 1024.0, (floor(i / 1024.0) + 0.5) / 16.0));\n"
@@ -584,7 +606,7 @@ static const char *const k_fragment =
     "        float e = dot(n, P - c0);\n"
     "        if (abs(e) > 24.0) continue;\n"
     "        vec3 X = P - e * n;\n"
-    "        if (in_tri(X, c0, c1, c2, n) || in_tri(X, c0, c2, c3, n)) return true;\n"
+    "        if (in_quad(X, c0, c1, c2, c3, n)) return true;\n"
     "    }\n"
     "    return false;\n"
     "}\n"
@@ -654,9 +676,7 @@ static const char *const k_fragment =
     "bool out_of(float si, vec3 L, vec3 P, vec3 N) {\n"
     "    return si >= 0.0 && opening(si, L, P, N, true);\n"
     "}\n"
-    "float reach(int li, vec3 P, vec3 L, vec3 N, inout float pr) {\n"
-    "    if (u_contain == 0) return 1.0;\n"
-    "    vec4 g = u_lsp[li];\n"
+    "float reach_g(vec4 g, vec3 P, vec3 L, vec3 N, inout float pr) {\n"
     "    if (g.x < 0.0) {\n"
     "        if (u_keepOut == 0) return 1.0;\n"
     "        if (pr < -1.5) pr = room_of(P, N);\n"
@@ -669,6 +689,16 @@ static const char *const k_fragment =
     "    if (out_of(g.x, L, P, N) || out_of(g.y, L, P, N) || out_of(g.z, L, P, N) || out_of(g.w, L, P, N)) return 2.0;\n"
     "    if (door_of(g.x, P) || door_of(g.y, P) || door_of(g.z, P) || door_of(g.w, P)) return 1.0;\n"
     "    return 0.0;\n"
+    "}\n"
+    "float reach(int li, vec3 P, vec3 L, vec3 N, inout float pr) {\n"
+    "    if (u_contain == 0) return 1.0;\n"
+    "    int n = li == u_ownIdx ? 2 : 1;\n"
+    "    float h = 0.0;\n"
+    "    for (int t = 0; t < n; t++) {\n"
+    "        h = reach_g(t == 0 ? u_lsp[li] : u_ownLsp, P, L, N, pr);\n"
+    "        if (h > 0.0) break;\n"
+    "    }\n"
+    "    return h;\n"
     "}\n"
     "float seen(vec3 P, vec3 L, float wP) {\n"
     "    if (u_march == 0) return 1.0;\n"
@@ -719,6 +749,21 @@ static const char *const k_fragment =
     "    lit += ref <= cube_at(s, r - (a + b) * k) ? 1.0 : 0.0;\n"
     "    lit += ref <= cube_at(s, r - (a - b) * k) ? 1.0 : 0.0;\n"
     "    return lit / 5.0;\n"
+    "}\n"
+    "float shadow_wide(float s, vec3 P, vec3 L, float reach, float soft) {\n"
+    "    vec3 r = P - L;\n"
+    "    float d = length(r);\n"
+    "    float ref = (d - u_shadowK.x - u_shadowK.y * d) / reach;\n"
+    "    vec3 a = normalize(cross(r, abs(r.z) < 0.9 * d ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));\n"
+    "    vec3 b = cross(r / max(d, 1e-3), a);\n"
+    "    float k = d * 0.006 * soft;\n"
+    "    float lit = 0.0;\n"
+    "    for (int i = 0; i < 24; i++) {\n"
+    "        float fi = float(i);\n"
+    "        float rr = sqrt((fi + 0.5) / 24.0) * k, th = fi * 2.39996;\n"
+    "        lit += ref <= cube_at(s, r + (a * cos(th) + b * sin(th)) * rr) ? 1.0 : 0.0;\n"
+    "    }\n"
+    "    return lit / 24.0;\n"
     "}\n"
     "float g_sunOcc;\n"
     "float g_sunTan;\n"
@@ -1029,6 +1074,11 @@ static const char *const k_fragment =
     "        if (a.r + a.g + a.b > 0.0) {\n"
     "            vec3 camPos = vec3(u_m0.w, u_m1.w, u_m2.w);\n"
     "            if (dot(N, camPos - world) < 0.0) N = -N;\n"
+    "            vec3 Np = N;\n"
+    "            if (u_poolSmooth.x > 0.0 && u_haveExact != 0) {\n"
+    "                Np = charPx ? Nsun : char_normal(uv, p, rel, N, abs(w * u_engine.x / (u_vp.z * u_proj.x)), u_poolSmooth.x, false);\n"
+    "                if (dot(Np, camPos - world) < 0.0) Np = -Np;\n"
+    "            }\n"
     "            vec3 add = vec3(0.0);\n"
     "            float dark = 0.0;\n"
     "            float nLit = 0.0, nBlocked = 0.0, nAway = 0.0;\n"
@@ -1041,8 +1091,11 @@ static const char *const k_fragment =
     "                float reachEnd = u_tail.x > 0.5 ? max(u_lp[i].w, u_lp[i].w * u_tail.z) : u_lp[i].w;\n"
     "                if (dist >= reachEnd) continue;\n"
     "                bool soft = u_lc[i].w < -0.5;\n"
-    "                float nd = dot(N, toL / max(dist, 1e-3));\n"
-    "                float ndl = soft ? clamp(0.5 + 0.5 * nd, 0.0, 1.0) : max(nd, 0.0);\n"
+    "                float nd = dot(Np, toL / max(dist, 1e-3));\n"
+    "                float pb = u_poolSmooth.y;\n"
+    "                float ndl = soft ? clamp(0.5 + 0.5 * nd, 0.0, 1.0)"
+    "                    : pb > 1.0 ? smoothstep(-pb, pb, nd) / smoothstep(-pb, pb, 1.0)"
+    "                    : pb > 0.0 && nd < pb ? pb * smoothstep(-pb, pb, nd) : max(nd, 0.0);\n"
     "                if (ndl <= 0.0) { nAway += 1.0; continue; }\n"
     "                float fade = max(1.0 - dist / u_lp[i].w, 0.0);\n"
     "                float att = soft ? fade * fade\n"
@@ -1057,9 +1110,12 @@ static const char *const k_fragment =
     "                if (att <= 0.0) continue;\n"
     "                if (seen(world + N * 12.0, u_lp[i].xyz, w) <= 0.0) { nBlocked += 1.0; continue; }\n"
     "                if (u_lsh[i].x >= 0.0) {\n"
-    "                    float sh = shadow_of(u_lsh[i].x, world + N * 4.0, u_lp[i].xyz, reachEnd);\n"
+    "                    bool own = abs(u_lsh[i].x - u_ownSh.x) < 0.5;\n"
+    "                    float sh = own && u_ownSh.y >= 0.0\n"
+    "                        ? shadow_wide(u_lsh[i].x, world + N * 4.0, u_lp[i].xyz, reachEnd, u_ownSh.y)\n"
+    "                        : shadow_of(u_lsh[i].x, world + N * 4.0, u_lp[i].xyz, reachEnd);\n"
     "                    shDbg = shDbg < 0.0 ? sh : min(shDbg, sh);\n"
-    "                    att *= mix(1.0, sh, u_shadowK.z * u_lsh[i].y);\n"
+    "                    att *= mix(1.0, sh, (own && u_ownSh.z >= 0.0 ? u_ownSh.z : u_shadowK.z) * u_lsh[i].y);\n"
     "                }\n"
     "                nLit += 1.0;\n"
     "                if (u_lc[i].w > 0.5) dark += att * ndl * dot(u_lc[i].rgb, vec3(0.3333));\n"
@@ -1198,6 +1254,7 @@ static void gpu_frame_begin(void)
 {
     uint64_t now = u9perf_now();
     int sample = ((u9telemetry_requested_groups() & U9TM_GROUP_BIT(U9TM_GROUP_GPU)) || g_scostOn) && now >= g_gpuNext;
+    if (u9bench_recording()) sample = 1;
     if (sample) g_gpuNext = now + u9perf_frequency() * GPU_SAMPLE_MS / 1000u;
     u9gpu_frame_begin(u9metrics_current()->frame_no, sample);
     u9gpu_begin(g_gpuScene);
@@ -1205,9 +1262,7 @@ static void gpu_frame_begin(void)
 
 static void *gl_proc(const char *name)
 {
-    INT_PTR p = (INT_PTR)wglGetProcAddress(name);
-    if (p >= -1 && p <= 3) return NULL;
-    return (void *)p;
+    return u9gl_getproc(name);
 }
 
 static void fail(const char *why)
@@ -1266,33 +1321,51 @@ static int load_entry_points(void)
     return 1;
 }
 
-static GLuint compile(GLenum type, const char *src, const char *what)
+static int shader_ok(GLuint sh, const char *what)
 {
-    GLuint s = fCreateShader(type);
-    GLint  ok = 0;
-    if (!s) return 0;
-    fShaderSource(s, 1, &src, NULL);
-    fCompileShader(s);
-    fGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    GLint ok = 0;
+    fGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
     if (!ok) {
         char log[512];
         GLsizei n = 0;
-        fGetShaderInfoLog(s, sizeof log - 1, &n, log);
+        fGetShaderInfoLog(sh, sizeof log - 1, &n, log);
         log[n > 0 ? n : 0] = 0;
         u9log_line("GLPOST %s shader did not compile: %s", what, log);
-        fDeleteShader(s);
-        return 0;
     }
-    return s;
+    return ok != 0;
 }
 
 static int make_program(void)
 {
-    GLuint vs = compile(GL_VERTEX_SHADER, k_vertex, "vertex");
-    GLuint fs = vs ? compile(GL_FRAGMENT_SHADER, k_fragment, "fragment") : 0;
-    GLint  ok = 0;
+    DWORD t0 = GetTickCount();
+    GLint ok = 0;
+    GLuint vs = fCreateShader(GL_VERTEX_SHADER);
+    GLuint fs = fCreateShader(GL_FRAGMENT_SHADER);
+    int vsOk, fsOk;
     if (!vs || !fs) {
         if (vs) fDeleteShader(vs);
+        if (fs) fDeleteShader(fs);
+        fail("the post shader could not be made");
+        return 0;
+    }
+    fShaderSource(vs, 1, &k_vertex, NULL);
+    fCompileShader(vs);
+    if (u9cfg_int("diag_post_cold", 0)) {
+        static char cold[96000];
+        const char *src = cold;
+        int n = snprintf(cold, sizeof cold, "%s\n// cold start %lu\n", k_fragment, (unsigned long)GetTickCount());
+        if (n > 0 && n < (int)sizeof cold) fShaderSource(fs, 1, &src, NULL);
+        else fShaderSource(fs, 1, &k_fragment, NULL);
+        u9log_line("GLPOST diag_post_cold: the shader marked new, so the driver builds it from scratch (%d bytes)", n);
+    } else {
+        fShaderSource(fs, 1, &k_fragment, NULL);
+    }
+    fCompileShader(fs);
+    vsOk = shader_ok(vs, "vertex");
+    fsOk = shader_ok(fs, "fragment");
+    if (!vsOk || !fsOk) {
+        fDeleteShader(vs);
+        fDeleteShader(fs);
         fail("the post shader did not compile");
         return 0;
     }
@@ -1338,11 +1411,14 @@ static int make_program(void)
     g_uSurf      = fGetUniformLocation(g_prog, "u_surf");
     g_uPoolDebug = fGetUniformLocation(g_prog, "u_poolDebug");
     g_uContain   = fGetUniformLocation(g_prog, "u_contain");
+    g_uPortalMargin = fGetUniformLocation(g_prog, "u_portalMargin");
     g_uKeepOut   = fGetUniformLocation(g_prog, "u_keepOut");
     g_uSpt       = fGetUniformLocation(g_prog, "u_spt");
     g_uNsp       = fGetUniformLocation(g_prog, "u_nsp");
     g_uTail      = fGetUniformLocation(g_prog, "u_tail");
     g_uLsp       = fGetUniformLocation(g_prog, "u_lsp");
+    g_uOwnIdx    = fGetUniformLocation(g_prog, "u_ownIdx");
+    g_uOwnLsp    = fGetUniformLocation(g_prog, "u_ownLsp");
     {
         int s;
         char name[8] = "u_sh0";
@@ -1352,6 +1428,8 @@ static int make_program(void)
         }
     }
     g_uLsh       = fGetUniformLocation(g_prog, "u_lsh");
+    g_uOwnSh     = fGetUniformLocation(g_prog, "u_ownSh");
+    g_uPoolSmooth = fGetUniformLocation(g_prog, "u_poolSmooth");
     g_uNight     = fGetUniformLocation(g_prog, "u_night");
     g_uNightKeep = fGetUniformLocation(g_prog, "u_nightKeep");
     g_uGlow      = fGetUniformLocation(g_prog, "u_glow");
@@ -1430,6 +1508,8 @@ static int make_program(void)
     g_uSunWorldBlend = fGetUniformLocation(g_prog, "u_sunWorldBlend");
     g_uSunCharBlend = fGetUniformLocation(g_prog, "u_sunCharBlend");
     g_uSunSmooth = fGetUniformLocation(g_prog, "u_sunSmooth");
+    u9log_line("GLPOST program built in %lu ms (compile and link; the driver's cache makes later starts quicker)",
+               (unsigned long)(GetTickCount() - t0));
     return 1;
 }
 
@@ -1866,6 +1946,13 @@ void u9glpost_init(void)
     if (g_warmth < 0.0f) g_warmth = 0.0f;
     if (g_warmth > 1.0f) g_warmth = 1.0f;
     g_soft      = u9cfg_int("gl_light_soft", 0);
+    g_ownAvShadow     = u9cfg_int("gl_light_shadow_avatar", 1) != 0;
+    g_poolSmooth      = (float)u9cfg_int("gl_light_smooth", 48);
+    g_poolSmoothBlend = (float)u9cfg_int("gl_light_smooth_blend", 100) / 100.0f;
+    if (g_poolSmooth < 0.0f) g_poolSmooth = 0.0f;
+    if (g_poolSmooth > 256.0f) g_poolSmooth = 256.0f;
+    if (g_poolSmoothBlend < 0.0f) g_poolSmoothBlend = 0.0f;
+    if (g_poolSmoothBlend > 2.56f) g_poolSmoothBlend = 2.56f;
     g_flickerRange  = u9cfg_int("gl_light_flicker_range", 5000);
     g_flickerSmooth = u9cfg_int("gl_light_flicker_smooth", 150);
     if (g_flickerSmooth < 0) g_flickerSmooth = 0;
@@ -2684,6 +2771,44 @@ static int lava_world(const U9FrameView *v, const float *f, float out[3])
     return 1;
 }
 
+typedef struct { int px, py, gx, gy; float ew, z, depth; } LavaTest;
+typedef struct {
+    volatile LONG state;
+    int      n, depthMode, map;
+    float    zRef, zFar;
+    LavaTest t[LAVA_TESTS];
+} LavaBatch;
+static LavaBatch g_lavaB[2];
+static LavaBatch *g_lavaFill;
+typedef void (APIENTRY *BindFbRawFn)(GLenum, GLuint);
+static BindFbRawFn g_lavaBindRaw;
+
+static void lava_read(unsigned long which)
+{
+    LavaBatch *b = &g_lavaB[which & 1];
+    int i;
+    g_lavaBindRaw(GL_FRAMEBUFFER, g_fbo);
+    for (i = 0; i < b->n; i++)
+        u9gl_real.ReadPixels(b->t[i].px, b->t[i].py, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &b->t[i].depth);
+    g_lavaBindRaw(GL_FRAMEBUFFER, 0);
+    InterlockedExchange(&b->state, 2);
+}
+
+static void lava_answer(const LavaBatch *b)
+{
+    U9FrameView v;
+    int i;
+    memset(&v, 0, sizeof v);
+    v.depthMode = b->depthMode; v.zRef = b->zRef; v.zFar = b->zFar;
+    for (i = 0; i < b->n; i++) {
+        const LavaTest *t = &b->t[i];
+        LavaCell *cell;
+        float dpt = eye_depth(&v, t->depth);
+        if (fabsf(dpt - t->ew) > 8.0f + 0.02f * t->ew) continue;
+        if ((cell = lava_cell(t->gx, t->gy, 1)) != NULL && t->z > cell->z) cell->z = t->z;
+    }
+}
+
 static void lava_run(void *ctx, unsigned first, unsigned count, unsigned glTex, int cutout)
 {
     const U9FrameView *v = g_lavaView;
@@ -2719,6 +2844,11 @@ static void lava_run(void *ctx, unsigned first, unsigned count, unsigned glTex, 
                 if (!world_to_pixel(v, p, &px, &py)) continue;
                 for (j = 0, ew = 0.0f; j < 3; j++) ew += v->m[j * 4 + 1] * (p[j] - v->m[j * 4 + 3]);
                 g_lavaTests++;
+                if (g_lavaFill) {
+                    LavaTest *q = &g_lavaFill->t[g_lavaFill->n++];
+                    q->px = px; q->py = py; q->gx = gx; q->gy = gy; q->ew = ew; q->z = p[2]; q->depth = 1.0f;
+                    continue;
+                }
                 fBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
                 glReadPixels(px, py, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
                 fBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -2750,9 +2880,34 @@ static void lava_learn(const U9FrameView *v)
     }
     g_lavaView = v;
     g_lavaTests = 0;
+    g_lavaFill = NULL;
+    if (u9q_recording()) {
+        int k;
+        if (!g_lavaBindRaw) g_lavaBindRaw = (BindFbRawFn)u9gl_getproc_raw("glBindFramebuffer");
+        for (k = 0; k < 2; k++)
+            if (g_lavaB[k].state == 2) {
+                if (g_lavaB[k].map == g_lavaMap) lava_answer(&g_lavaB[k]);
+                g_lavaB[k].state = 0;
+            }
+        for (k = 0; k < 2 && g_lavaBindRaw; k++)
+            if (g_lavaB[k].state == 0) {
+                g_lavaFill = &g_lavaB[k];
+                g_lavaFill->n = 0; g_lavaFill->map = g_lavaMap;
+                g_lavaFill->depthMode = v->depthMode; g_lavaFill->zRef = v->zRef; g_lavaFill->zFar = v->zFar;
+                break;
+            }
+        if (!g_lavaFill) g_lavaTests = LAVA_TESTS;
+    }
     {
         int before = g_lavaN;
         u9gl_runs_with_texture(U9TEX_LAVA, lava_run, NULL);
+        if (g_lavaFill) {
+            if (g_lavaFill->n) {
+                g_lavaFill->state = 1;
+                u9q_call(lava_read, (unsigned long)(g_lavaFill - g_lavaB));
+            }
+            g_lavaFill = NULL;
+        }
         if (g_lavaN != before && (g_lavaN / 16 != before / 16 || before == 0))
             u9log_line("GLPOST lava: %d cells known on map %d", g_lavaN, map);
     }
@@ -3157,6 +3312,7 @@ void u9glpost_end(int surfW, int surfH)
         {
             int pools = g_pools && have && v.depthMode == 2;
             fUniform1i(g_uPools, pools);
+            fUniform2f(g_uPoolSmooth, g_poolSmooth, g_poolSmoothBlend);
             {
                 int s;
                 for (s = 0; s < U9SHADOW_MAX; s++) fUniform1i(g_uSh[s], 4 + s);
@@ -3169,7 +3325,7 @@ void u9glpost_end(int surfW, int surfH)
                 static U9LightSnap all[128 + LAVA_LIGHTS + U9FX_LIGHTS + U9FX_RUNE_LIGHTS + U9FX_PILLAR_LIGHTS + 1];
                 static GLfloat lp[MAX_POOL_LIGHTS * 4], lc[MAX_POOL_LIGHTS * 4];
                 float cam[3], dt, fw[MAX_POOL_LIGHTS], av[3];
-                int lsp[MAX_POOL_LIGHTS + 1][U9SP_LINKED], haveAv = 0, roomsKnown = 0, r2;
+                int lsp[MAX_POOL_LIGHTS + 2][U9SP_LINKED], haveAv = 0, roomsKnown = 0, r2, ownK = -1;
                 int n = boost_torches(all, drop_fill(all, u9light_snapshot(all, 128))), k, m, idx[MAX_POOL_LIGHTS],
                     slot[MAX_POOL_LIGHTS];
                 DWORD now = u9time_now();
@@ -3226,10 +3382,12 @@ void u9glpost_end(int surfW, int surfH)
                     fUniform4fv(g_uLc, m, lc);
                 }
                 fUniform1i(g_uContain, g_contain);
+                fUniform1f(g_uPortalMargin, g_portalMargin);
+                fUniform1i(g_uOwnIdx, -1);
                 fUniform3f(g_uTail, (float)g_tail, g_tailLevel, g_tailReach);
                 if (g_contain && m) {
                     static U9SpaceSet set;
-                    static float pos[MAX_POOL_LIGHTS + 1][3], base[MAX_POOL_LIGHTS + 1][3], rch[MAX_POOL_LIGHTS + 1];
+                    static float pos[MAX_POOL_LIGHTS + 2][3], base[MAX_POOL_LIGHTS + 2][3], rch[MAX_POOL_LIGHTS + 2];
                     int inRoom = 0, r;
                     GLfloat lspf[MAX_POOL_LIGHTS * U9SP_LINKED];
                     for (k = 0; k < m; k++) {
@@ -3242,8 +3400,19 @@ void u9glpost_end(int surfW, int surfH)
                         for (r = 0; r < 3; r++) pos[m][r] = base[m][r] = av[r];
                         rch[m] = 0.0f;
                     }
-                    u9spaces_for_lights((const float (*)[3])base, (const float (*)[3])pos, rch, m + haveAv,
+                    ownK = -1;
+                    for (k = 0; k < m && haveAv && g_ownRoom; k++)
+                        if (all[idx[k]].type == 0) { ownK = k; break; }
+                    if (ownK >= 0) {
+                        for (r = 0; r < 3; r++) pos[m + 1][r] = base[m + 1][r] = pos[ownK][r];
+                        rch[m + 1] = 0.0f;
+                    }
+                    u9spaces_for_lights((const float (*)[3])base, (const float (*)[3])pos, rch, m + haveAv + (ownK >= 0),
                                         g_keepOut, cam, lsp, &set, castLive ? SUN_ROOMS : 0.0f);
+                    fUniform1i(g_uOwnIdx, ownK);
+                    if (ownK >= 0)
+                        fUniform4f(g_uOwnLsp, (float)lsp[m + 1][0], (float)lsp[m + 1][1], (float)lsp[m + 1][2],
+                                   (float)lsp[m + 1][3]);
                     for (k = 0; k < m; k++) {
                         if (haveAv && all[idx[k]].type == 0)
                             for (r = 0; r < U9SP_LINKED; r++) lsp[k][r] = lsp[m][r];
@@ -3330,6 +3499,7 @@ void u9glpost_end(int surfW, int surfH)
                         if (k == pick || (all[idx[k]].flags & 0x02u) || fw[k] < 0.99f ||
                             all[idx[k]].type == U9TYPE_LAVA_LIGHT ||
                             (all[idx[k]].type == U9TYPE_FIRE_LIGHT && !g_shadowFire) ||
+                            (all[idx[k]].type == U9TYPE_FIRE_LIGHT && (all[idx[k]].flags & U9LIGHT_NOSHADOW)) ||
                             all[idx[k]].type == U9TYPE_RUNE_LIGHT || all[idx[k]].type == U9TYPE_PILLAR_LIGHT || all[idx[k]].type == U9TYPE_GATE_LIGHT) continue;
                         want[nWant++] = k;
                     }
@@ -3359,6 +3529,7 @@ void u9glpost_end(int surfW, int surfH)
                         g_sh[s].w = g_fadeMs > 0 ? step : 1.0f;
                     }
                     uint64_t cubesT0 = u9perf_now();
+                    int ownSlot = -1;
                     g_shadowHeld = 0;
                     u9gpu_begin(g_gpuPoolShadows);
                     u9shadow_new_frame(&v);
@@ -3373,7 +3544,29 @@ void u9glpost_end(int surfW, int surfH)
                             float reach = l->range * (g_tail && g_tailReach > 1.0f ? g_tailReach : 1.0f);
                             uint64_t cubeT0 = u9perf_now();
                             unsigned memBefore = g_shadowMemTris;
+                            float keepCol = g_shadowColumn, keepFix = g_shadowFixture;
+                            int own = l->type == 0 && (g_shadowOwnColumn >= 0.0f || g_shadowOwnFixture >= 0.0f);
+                            if (own) {
+                                static unsigned lastRec;
+                                static float lastCol = -2.0f, lastFix = -2.0f;
+                                if (g_shadowOwnColumn >= 0.0f) g_shadowColumn = g_shadowOwnColumn;
+                                if (g_shadowOwnFixture >= 0.0f) g_shadowFixture = g_shadowOwnFixture;
+                                if (l->rec != lastRec || g_shadowColumn != lastCol || g_shadowFixture != lastFix) {
+                                    float dx = l->pos[0] - av[0], dy = l->pos[1] - av[1];
+                                    u9log_line("GLPOST own light: %.0f,%.0f,%.0f range %.0f, %.0f across and %+.0f up"
+                                               " from the Avatar's feet%s; column %.0f, fixture %.0f",
+                                               l->pos[0], l->pos[1], l->pos[2], l->range, sqrtf(dx * dx + dy * dy),
+                                               l->pos[2] - (av[2] - 90.0f), haveAv ? "" : " (Avatar not read)",
+                                               g_shadowColumn, g_shadowFixture);
+                                    lastRec = l->rec; lastCol = g_shadowColumn; lastFix = g_shadowFixture;
+                                }
+                            }
+                            g_shadowAvSkip = l->type == 0 && !g_ownAvShadow && haveAv;
+                            if (g_shadowAvSkip) { g_shadowAv[0] = av[0]; g_shadowAv[1] = av[1]; g_shadowAv[2] = av[2] - 90.0f; }
                             cube = u9shadow_build(&v, l->pos, reach, s, l->type != U9TYPE_FILL_LIGHT);
+                            g_shadowAvSkip = 0;
+                            g_shadowColumn = keepCol;
+                            g_shadowFixture = keepFix;
                             if (g_scostOn && cube)
                                 u9scost_cube(s, l->pos, reach, l->type, g_shadowTris, g_shadowMemTris - memBefore,
                                              u9perf_now() - cubeT0);
@@ -3383,13 +3576,17 @@ void u9glpost_end(int surfW, int surfH)
                         glBindTexture(GL_TEXTURE_CUBE_MAP_, cube);
                         lsh[at * 2] = (float)s;
                         lsh[at * 2 + 1] = g_sh[s].w;
+                        if (all[idx[at]].type == 0) ownSlot = s;
                         g_shadowHeld++;
                     }
                     if (g_scostOn) u9scost_add(U9SC_CUBES, u9perf_now() - cubesT0);
+                    u9bench_add(U9B_SEC_CUBES, u9perf_now() - cubesT0);
                     fActiveTexture(GL_TEXTURE0);
                     fUseProgram(g_prog);
                     fUniform4f(g_uShadowK, g_shadowBias, g_shadowSlope, g_shadowStrength, g_shadowSoft);
                     if (m) fUniform2fv(g_uLsh, m, lsh);
+                    fUniform3f(g_uOwnSh, ownSlot >= 0 && (g_shadowOwnSoft >= 0.0f || g_shadowOwnStrength >= 0.0f)
+                               ? (float)ownSlot : -1.0f, g_shadowOwnSoft, g_shadowOwnStrength);
                     for (k = 0; k < m && k < MAX_POOL_LIGHTS; k++) {
                         g_ppSlot[k] = (int)lsh[k * 2];
                         g_ppW[k] = lsh[k * 2 + 1];
@@ -3433,6 +3630,7 @@ void u9glpost_end(int surfW, int surfH)
                 uint64_t sunT0 = u9perf_now();
                 maps = castLive ? u9shadow_build_sun(&v, castDir, &sm, &sm2) : 0;
                 if (g_scostOn) u9scost_add(U9SC_SUN, u9perf_now() - sunT0);
+                u9bench_add(U9B_SEC_SUN, u9perf_now() - sunT0);
             }
             u9gpu_end(g_gpuSunShadows);
             if (castLive && maps > 0) {
@@ -4218,7 +4416,15 @@ void u9glpost_pool_command(const char *arg, void (*out)(const char *fmt, ...))
                     "a lamp keeps its share of the memory while the memory is the same" : "every pass makes every choice again");
                 return;
             }
-            else if (*w) { out("pool shadow memory on|off | animated on|off | faces on|off | grid on|off | runbox on|off | keep on|off"); return; }
+            else if (!strcmp(w, "gpu on") || !strcmp(w, "gpu off")) {
+                g_lmGpu = w[5] == 'n';
+                u9log_line("GLPOST shadow memory gpu: %s (%u uploads, %u faces so far)", g_lmGpu ? "on" : "off",
+                           g_lmGpuUploads, g_lmGpuFaces);
+                out("lamp memory on the GPU %s: %s", g_lmGpu ? "ON" : "off", g_lmGpu ?
+                    "the lamps draw the memory from a buffer, sent when it changes" : "the lamps send the memory's vertices every frame");
+                return;
+            }
+            else if (*w) { out("pool shadow memory on|off | animated on|off | faces on|off | grid on|off | runbox on|off | keep on|off | gpu on|off"); return; }
             if (*w) u9log_line("GLPOST shadow memory: %s, animated objects %s", g_shadowMem ? "on" : "off",
                                g_shadowMemAnimated ? "kept" : "left out");
             out("the memory keeps animated objects (characters...): %s%s", g_shadowMemAnimated ? "on" : "OFF - they cast only while drawn",
@@ -4297,6 +4503,35 @@ void u9glpost_pool_command(const char *arg, void (*out)(const char *fmt, ...))
         } else if (!strncmp(v, "column ", 7)) {
             g_shadowColumn = (float)atof(v + 7);
             if (g_shadowColumn < 0.0f) g_shadowColumn = 0.0f;
+        } else if (!strcmp(v, "own avatar on") || !strcmp(v, "own avatar off")) {
+            g_ownAvShadow = v[12] == 'n';
+            out("the Avatar's own light: he casts %s", g_ownAvShadow ? "his shadow (on)" : "no shadow (off)");
+        } else if (!strncmp(v, "own strength ", 13)) {
+            const char *n = v + 13;
+            int pc = atoi(n);
+            if (pc > 100) pc = 100;
+            g_shadowOwnStrength = !strcmp(n, "off") || pc < 0 ? -1.0f : (float)pc / 100.0f;
+            if (g_shadowOwnStrength < 0.0f) out("the Avatar's own light: strength as the lamps (%d%%)", (int)(g_shadowStrength * 100.0f + 0.5f));
+            else out("the Avatar's own light: strength %d%% (lamps %d%%)", pc, (int)(g_shadowStrength * 100.0f + 0.5f));
+        } else if (!strncmp(v, "own soft ", 9)) {
+            const char *n = v + 9;
+            int pc = atoi(n);
+            if (pc > 3000) pc = 3000;
+            g_shadowOwnSoft = !strcmp(n, "off") || pc < 0 ? -1.0f : (float)pc / 100.0f;
+            if (g_shadowOwnSoft < 0.0f) out("the Avatar's own light: soft as the lamps (%d%%)", (int)(g_shadowSoft * 100.0f + 0.5f));
+            else out("the Avatar's own light: soft %d%%, 24 samples (lamps %d%%, 5 samples)", pc,
+                     (int)(g_shadowSoft * 100.0f + 0.5f));
+        } else if (!strncmp(v, "own column ", 11) || !strncmp(v, "own fixture ", 12)) {
+            int col = v[4] == 'c';
+            const char *n = v + (col ? 11 : 12);
+            float x = !strcmp(n, "off") ? -1.0f : (float)atof(n);
+            if (x < 0.0f) x = -1.0f;
+            if (col) g_shadowOwnColumn = x; else g_shadowOwnFixture = x;
+            out("the Avatar's own light: column %s, fixture %s (lamps: column %.0f, fixture %.0f)",
+                g_shadowOwnColumn < 0.0f ? "as lamps" : "set", g_shadowOwnFixture < 0.0f ? "as lamps" : "set",
+                (double)g_shadowColumn, (double)g_shadowFixture);
+            if (g_shadowOwnColumn >= 0.0f) out("  own column %.0f", (double)g_shadowOwnColumn);
+            if (g_shadowOwnFixture >= 0.0f) out("  own fixture %.0f", (double)g_shadowOwnFixture);
         }
         else if (!strncmp(v, "bias ", 5)) {
             g_shadowBias = (float)atof(v + 5);
@@ -4316,10 +4551,21 @@ void u9glpost_pool_command(const char *arg, void (*out)(const char *fmt, ...))
             g_shadowStrength = (float)pc / 100.0f;
         } else if (*v) {
             out("pool shadow on|off | view | debug | cutouts on|off | size <texels> | bias <units> |"
-                " strength <percent> | soft <percent> | slope <percent> | near <units> | fixture <units> | part <units> | column <units> | count <1-8> | blob on|off (hide the game's blob shadow) |"
+                " strength <percent> | soft <percent> | slope <percent> | near <units> | fixture <units> | part <units> | column <units> | own column|fixture <units>|off, own soft|strength <percent>|off, own avatar on|off (the Avatar's own light) | count <1-8> | blob on|off (hide the game's blob shadow) |"
                 " memory on|off | backfaces on|off | fire on|off | guard <percent, 0 off>");
             return;
         }
+    }
+    else if (!strncmp(arg, "smooth ", 7) || !strncmp(arg, "smoothblend ", 12)) {
+        int sm = arg[6] == ' ';
+        const char *n = arg + (sm ? 7 : 12);
+        float x = !strcmp(n, "off") ? 0.0f : (float)atof(n);
+        if (x < 0.0f) x = 0.0f;
+        if (sm) g_poolSmooth = x > 256.0f ? 256.0f : x;
+        else g_poolSmoothBlend = (x > 256.0f ? 256.0f : x) / 100.0f;
+        out("lamps' facing: smoothed over %.0f units%s, edge eased over %.0f%% past edge-on%s",
+            (double)g_poolSmooth, g_poolSmooth > 0.0f ? "" : " (off: each triangle's own)",
+            (double)(g_poolSmoothBlend * 100.0f), g_poolSmoothBlend > 0.0f ? "" : " (off: cut at edge-on)");
     }
     else if (!strcmp(arg, "rank screen")) g_rank = 1;
     else if (!strcmp(arg, "rank near"))   g_rank = 0;
@@ -4337,6 +4583,17 @@ void u9glpost_pool_command(const char *arg, void (*out)(const char *fmt, ...))
         if (g_flickerRange < 0) g_flickerRange = 0;
         if (g_flickerRange > 100000) g_flickerRange = 100000;
         flicker_range_apply();
+    }
+    else if (!strcmp(arg, "ownroom on") || !strcmp(arg, "ownroom off")) {
+        g_ownRoom = arg[9] == 'n';
+        out(g_ownRoom ? "the Avatar's own light reaches from his room and from the room where it hangs"
+                      : "the Avatar's own light reaches from his room only");
+    }
+    else if (!strncmp(arg, "portal ", 7)) {
+        float x = !strcmp(arg + 7, "off") ? 0.0f : (float)atof(arg + 7);
+        g_portalMargin = x < 0.0f ? 0.0f : x > 64.0f ? 64.0f : x;
+        out("portals: each %.0f units larger on every side than spaces.flx draws it%s", (double)g_portalMargin,
+            g_portalMargin > 0.0f ? "" : " (off: as stored)");
     }
     else if (!strcmp(arg, "contain on"))  g_contain = 1;
     else if (!strcmp(arg, "contain off")) g_contain = 0;
@@ -4367,7 +4624,7 @@ void u9glpost_pool_command(const char *arg, void (*out)(const char *fmt, ...))
         g_strength = (float)pc / 100.0f;
     } else if (*arg) {
         out("pool on|off | pool contain on|off | pool keepout on|off | pool march on|off | pool replace on|off | pool fill cut|keep | pool lava ... | pool fire ... | pool glow ... | pool rune ... |"
-            " pool strength <percent> | pool warmth <percent> | pool soft on|off | pool debug 0|1|2 | pool rooms |"
+            " pool strength <percent> | pool portal <units>|off | pool ownroom on|off | pool smooth <units>|off | pool smoothblend <percent>|off | pool warmth <percent> | pool soft on|off | pool debug 0|1|2 | pool rooms |"
             " pool probe | pool tail off|spill|all | pool tail level <percent> | pool tail reach <percent> |"
             " pool flicker smooth <ms> | pool flicker range <units, 0 the game's> | pool rank screen|near |"
             " pool fade <ms> | pool max <lights, 1-64> | pool shadow ...");
@@ -4409,6 +4666,11 @@ void u9glpost_pool_command(const char *arg, void (*out)(const char *fmt, ...))
         " with no edge over %.0f cast nothing; in any run, those wholly within %.0f across at any height"
         " (a chain, a post, a lantern)", (double)g_shadowNear, (double)(g_shadowFixture * 0.5f), (double)g_shadowPart,
         (double)g_shadowColumn);
+    out("the Avatar's own light (lantern, torch): his shadow %s; column %.0f, fixture %.0f, soft %.0f%%, strength %.0f%% (-1: as the lamps)",
+        g_ownAvShadow ? "on" : "off",
+        (double)g_shadowOwnColumn, (double)g_shadowOwnFixture,
+        g_shadowOwnSoft < 0.0f ? -1.0 : (double)(g_shadowOwnSoft * 100.0f),
+        g_shadowOwnStrength < 0.0f ? -1.0 : (double)(g_shadowOwnStrength * 100.0f));
     out("shadow cubes drawn %u; the last: %u triangles, %u fixture triangles, %u runs drawn, %u culled;"
         " the Avatar's lamp changed %u times", g_shadowBuilds, g_shadowTris, g_shadowFixtures,
         g_shadowRunsDrawn, g_shadowRunsCulled, g_shadowChanges);

@@ -144,6 +144,12 @@ Steam: once installed, Steam's Play button starts the game with U9GL. Large addr
 space applies only when you start the game with U9GL's Play. If Install cannot write to
 the Steam folder, run U9GL.exe as administrator to install.
 
+A slow first start: the first time the game starts with U9GL, the screen can stay black
+for up to 15 seconds or so right after the game window opens, while your graphics driver
+builds U9GL's lighting shader. It is not a hang; wait and the game carries on. The driver
+keeps what it built, so later starts are quick. It happens once more after a U9GL update
+that changes the lighting, or after you update your graphics driver.
+
 To remove U9GL: Uninstall in the dashboard, then delete this folder.
 
 $dotnetNote

@@ -1,6 +1,6 @@
 #include <windows.h>
 #include <stdio.h>
-#include <GL/gl.h>
+#include "glapi.h"
 #include "glpost.h"
 #include "metrics.h"
 

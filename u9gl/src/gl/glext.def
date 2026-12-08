@@ -1,0 +1,18 @@
+/* Extension calls the recorder queues (no return value, only plain numbers). They come
+   from u9gl_getproc by name. EX<n>(Id, "gl name", the type of each argument). Included
+   several times with different definitions of EX1..EX5. */
+EX1(ActiveTexture, "glActiveTexture", GLenum)
+EX2(BindFramebuffer, "glBindFramebuffer", GLenum, GLuint)
+EX1(BlendEquation, "glBlendEquation", GLenum)
+EX1(UseProgram, "glUseProgram", GLuint)
+EX2(Uniform1f, "glUniform1f", GLint, GLfloat)
+EX2(Uniform1i, "glUniform1i", GLint, GLint)
+EX3(Uniform2f, "glUniform2f", GLint, GLfloat, GLfloat)
+EX4(Uniform3f, "glUniform3f", GLint, GLfloat, GLfloat, GLfloat)
+EX5(Uniform4f, "glUniform4f", GLint, GLfloat, GLfloat, GLfloat, GLfloat)
+EX5(ColorMaski, "glColorMaski", GLuint, GLboolean, GLboolean, GLboolean, GLboolean)
+EX5(ColorMaskIndexedEXT, "glColorMaskIndexedEXT", GLuint, GLboolean, GLboolean, GLboolean, GLboolean)
+EX5(FramebufferTexture2D, "glFramebufferTexture2D", GLenum, GLenum, GLenum, GLuint, GLint)
+EX5(TexStorage2D, "glTexStorage2D", GLenum, GLsizei, GLenum, GLsizei, GLsizei)
+EX5(TexStorage2DARB, "glTexStorage2DARB", GLenum, GLsizei, GLenum, GLsizei, GLsizei)
+EX2(QueryCounter, "glQueryCounter", GLuint, GLenum)

@@ -28,7 +28,7 @@ static void tally_skip(uintptr_t r, uint32_t pf)
 {
     uintptr_t mat;
     int tex = -1, i;
-    if (readable4(r + U9_OFF_CUR_MATERIAL) && (mat = rd32(r + U9_OFF_CUR_MATERIAL)) != 0 && readable4(mat + U9_MAT_TEXID))
+    if ((mat = rd32(r + U9_OFF_CUR_MATERIAL)) != 0 && readable4(mat + U9_MAT_TEXID))
         tex = *(const volatile int16_t *)(mat + U9_MAT_TEXID);
     for (i = 0; i < g_bfTallyN; i++)
         if (g_bfTally[i].tex == tex && g_bfTally[i].pf == pf) { g_bfTally[i].n++; return; }
@@ -61,7 +61,6 @@ static int __attribute__((cdecl, used)) back_face_wanted(void)
     uint32_t pf;
     if (!g_bfOn || !r) return 0;
     if (!u9gl_is_bound((void *)r)) { g_bfSkipped++; return 0; }
-    if (!readable4(r + U9_OFF_PRIM_FLAGS)) return 0;
     pf = rd32(r + U9_OFF_PRIM_FLAGS);
     if (pf & (U9_PRIM_TRANSLUCENT | U9_PRIM_SECONDARY)) {
         g_bfSkipped++;

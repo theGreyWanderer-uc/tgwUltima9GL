@@ -33,11 +33,22 @@ public partial class App : Application
 
         _log = new ActionLog(LogPath(folder));
         _webDashboard = new WebDashboardViewModel(settings, _log, folder);
-        var window = new MainWindow { DataContext = new MainViewModel(folder, settings, _log, _webDashboard) };
+        var model = new MainViewModel(folder, settings, _log, _webDashboard);
+        var window = new MainWindow { DataContext = model };
         window.Closing += OnMainWindowClosing;
         MainWindow = window;
         window.Show();
         _ = _webDashboard.InitializeAsync();
+
+        if (Array.Exists(e.Args, a => string.Equals(a, "--play", StringComparison.OrdinalIgnoreCase)))
+        {
+            _log.Write("--play on the command line: pressing Play");
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+            {
+                if (model.PlayCommand.CanExecute(null)) model.PlayCommand.Execute(null);
+                else _log.Write("--play: Play is not possible now");
+            });
+        }
     }
 
     private async void OnMainWindowClosing(object? sender, CancelEventArgs e)
