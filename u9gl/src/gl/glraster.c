@@ -1639,7 +1639,7 @@ typedef struct {
     float x0, y0, x1, y1;
     float ox0, oy0, ox1, oy1;
     float fx, cx, cy, sx, sy, rx, ry;
-    int   top, hud;
+    int   top, hud, asis;   /* asis: the book, drawn as the game does - a click there goes through unchanged */
     uintptr_t widget;
     int   wx, wy;
     unsigned tex;
@@ -1718,7 +1718,7 @@ int u9gl_ui_window_moved(const float o[4])
     float w = o[2] - o[0], h = o[3] - o[1];
     for (k = 0; k < g_uiBoxN; k++) {
         const UiBox *b = &g_uiBox[k];
-        if (b->hud || ui_small(b, g_uiW, g_uiH)) continue;
+        if (b->hud || b->asis || ui_small(b, g_uiW, g_uiH)) continue;
         if (fabsf((b->ox1 - b->ox0) - w) > 1.0f || fabsf((b->oy1 - b->oy0) - h) > 1.0f) continue;
         if (fabsf(b->ox0 - o[0]) <= 1.0f && fabsf(b->oy0 - o[1]) <= 1.0f) return 0;
         elsewhere = 1;
@@ -1886,7 +1886,7 @@ int u9gl_ui_world_point(float *x, float *y)
         if (u9gl_ui_game_hit(*x * 640.0f / g_uiW, *y * 480.0f / g_uiH, 0) == 0) break;
         for (k = 0; k < g_uiBoxN; k++) {
             const UiBox *b = &g_uiBox[k];
-            if (ui_small(b, g_uiW, g_uiH)) continue;
+            if (b->asis || ui_small(b, g_uiW, g_uiH)) continue;
             if (*x < b->ox0 || *x > b->ox1 || *y < b->oy0 || *y > b->oy1) continue;
             if (b->hud) {
                 if (!ui_solid(b, *x, *y)) continue;
@@ -2139,6 +2139,19 @@ static void ui_draw_begin(unsigned i, float W, float H)
     int top, hud = 1;
 
     g_uiKeepN = 0;
+    if (u9gl_ui_active() && un && r->book && g_uiBoxN < UI_BOX_MAX && interface_mark(r, W, H) && ui_as_drawn(r, W, H)) {
+        static int on = -1;
+        if (on < 0) on = u9cfg_int("ui_book_click", 1) ? 1 : 0;
+        if (on) {   /* the book stays where the game draws it: its clicks must not be moved by a window box laid over it */
+            UiBox *b = &g_uiBox[g_uiBoxN++];
+            memset(b, 0, sizeof *b);
+            b->x0 = b->ox0 = r->x0; b->y0 = b->oy0 = r->y0;
+            b->x1 = b->ox1 = r->x1; b->y1 = b->oy1 = r->y1;
+            b->fx = b->rx = b->ry = 1.0f;
+            b->asis = 1;
+        }
+        return;
+    }
     if (!u9gl_ui_active() || !un || !interface_mark(r, W, H) || ui_as_drawn(r, W, H)) return;
     if (un > g_uiKeepCap) {
         unsigned cap = un + 1024u;
@@ -2188,7 +2201,7 @@ static void ui_draw_begin(unsigned i, float W, float H)
         b->y0 = ya < yb ? ya : yb; b->y1 = ya < yb ? yb : ya;
         b->ox0 = r->x0; b->oy0 = r->y0; b->ox1 = r->x1; b->oy1 = r->y1;
         b->fx = fx; b->cx = cx; b->cy = cy; b->sx = sx; b->sy = sy;
-        b->rx = rx; b->ry = ry; b->hud = hud; b->top = top;
+        b->rx = rx; b->ry = ry; b->hud = hud; b->top = top; b->asis = 0;
         b->widget = 0; b->wx = b->wy = 0;
         if (!hud && g_uiPlace[i].win) {
             const U9UiLayer *w = &g_uiLayer[g_uiPlace[i].win - 1];
