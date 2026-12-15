@@ -12,7 +12,8 @@ What changed in each release, for players. Settings named here are in the U9GL l
   along the glazing bars of eight house windows, the edges of three trees and two cloth-like
   pieces; those pixels now take the colour next to them.
 - **Fixed: with "Keep shape" on, the spellbook's and journal's pages could not be turned while
-  the backpack or a bag was open behind the book** (found by DarkVamp76). Came in with 0.6.5.
+  the backpack or a bag was open behind the book** (reported and fixed by DarkVamp76). Came in
+  with 0.6.5.
 
 ## 0.6.5 (2026-12-08)
 
