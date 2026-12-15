@@ -2,6 +2,19 @@
 
 What changed in each release, for players. Settings named here are in the U9GL launcher.
 
+## 0.6.6 (2026-12-15)
+
+- **Dropped items stay where you drop them.** In the backpack, a bag or the belt, an item let
+  go between two spaces, beside them or on one already taken now goes to the nearest empty
+  space instead of the top left. On by default: "Dropped items stay where you drop them" on
+  the Fixes page.
+- **No more pink lines on house windows and some trees.** The game's own art has leftover pink
+  along the glazing bars of eight house windows, the edges of three trees and two cloth-like
+  pieces; those pixels now take the colour next to them.
+- **Fixed: with "Keep shape" on, the spellbook's and journal's pages could not be turned while
+  the backpack or a bag was open behind the book** (reported and fixed by DarkVamp76). Came in
+  with 0.6.5.
+
 ## 0.6.5 (2026-12-08)
 
 - **Faster.** In busy places such as Lord British's castle, the church and Britain, the game

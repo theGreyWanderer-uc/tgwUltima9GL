@@ -234,6 +234,8 @@ static const SymRow TABLE[U9SYM_COUNT] = {
         { 0x00632A0Fu, "lever step 0x00632940: CALL __ftol 0x00710E40, step = (int)(frame_ms*0.2), towards 0" },
     [U9SYM_LEVER_STEP_UP_CALL] =
         { 0x00632A4Eu, "lever step 0x00632940: CALL __ftol 0x00710E40, step = (int)(frame_ms*-0.2), towards 60" },
+    [U9SYM_PLACE_ITEM_CELLAT_CALL] =
+        { 0x005CA4B7u, "ContainerWindow_PlaceItem 0x005CA480: CALL ContainerWindow_CellAt 0x005C94A0, thiscall (window, x, y, byIndex), RET 0xC; 0 or a taken cell -> FirstEmptyCell" },
     [U9SYM_SPACES_ASSIGN_OBJECT] =
         { 0x0053C5B0u, "Spaces_AssignObject entry, PUSH ECX / PUSH EBX / PUSH EBP / MOV EBP,[ESP+0x10]: thiscall on the space manager (scene record, world object), RET 8; doors re-test their portals here" },
     [U9SYM_SPACES_RESET_PORTALS] =

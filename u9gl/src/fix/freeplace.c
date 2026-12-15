@@ -216,6 +216,21 @@ static int free_rect(uintptr_t win, FreeRect *fr)
     return 1;
 }
 
+int u9freeplace_owns(void *win)
+{
+    FreeRect fr;
+    uint32_t kind = rd32((uintptr_t)win + WIN_KIND);
+    if (!(kind == 1 ? (void *)o_placePack : kind == 0 ? (void *)o_placeBag : NULL)) return 0;
+    return free_rect((uintptr_t)win, &fr);
+}
+
+int u9freeplace_shown(void *win, int x, int y)
+{
+    FreeRect fr;
+    if (!free_rect((uintptr_t)win, &fr)) return 1;
+    return x >= fr.l && x < fr.r && y >= fr.t && y < fr.b;
+}
+
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 static void clear_cells(uintptr_t win, const FreeRect *fr)
