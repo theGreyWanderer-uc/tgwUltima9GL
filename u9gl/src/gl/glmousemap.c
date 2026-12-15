@@ -7,6 +7,7 @@
 #include "../common/symbols.h"
 #include "../common/lifecycle.h"
 #include "../injection/config.h"
+#include "../fix/lightwatch.h"
 #include "glmousemap.h"
 #include "bench.h"
 
@@ -512,6 +513,13 @@ static BOOL WINAPI h_setCursor(int x, int y)
     return o_setCursor(x, y);
 }
 
+static unsigned g_bookMsgs, g_bookSaved;
+
+static int book_takes(float gx, float gy)
+{
+    return u9light_book_open() && u9gl_ui_game_hit(gx, gy, 0) < 0;
+}
+
 static void ui_message(UINT msg, WPARAM keys, DWORD when, float *gx, float *gy)
 {
     static float dx0, dy0, dpx, dpy, drx = 1.0f, dry = 1.0f, lastUx, lastUy;
@@ -523,7 +531,8 @@ static void ui_message(UINT msg, WPARAM keys, DWORD when, float *gx, float *gy)
     int at[2] = { 0, 0 };
     float px = *gx * g_writeX, py = *gy * g_writeY;
     float ux = px, uy = py, gx0 = *gx, gy0 = *gy, brx = 1.0f, bry = 1.0f;
-    int under, hit, how, dragBefore = g_drag, press, held;
+    float bookX = 0.0f;
+    int under, hit, how, dragBefore = g_drag, press, held, behind = 0;
 
     g_markEvent = 0;
     g_markOnly = 0;
@@ -543,7 +552,14 @@ static void ui_message(UINT msg, WPARAM keys, DWORD when, float *gx, float *gy)
         }
     }
     under = u9gl_ui_unmap(&ux, &uy, &brx, &bry);
-    if (g_drag == 2 && (held || msg == WM_LBUTTONUP)) {
+    if (g_drag != 2 && book_takes(*gx, *gy)) {
+        g_bookMsgs++;
+        if (under) { behind = under; bookX = ux / g_writeX; g_bookSaved++; }
+        under = 0;
+        ux = px; uy = py;
+        hit = 0;
+        how = 5;
+    } else if (g_drag == 2 && (held || msg == WM_LBUTTONUP)) {
         float mx = px - dx0, my = py - dy0;
         if (!srcW || !u9gl_ui_drag(srcW, srcAt, &mx)) { mx *= drx; my *= dry; }
         ux = dpx + mx;
@@ -611,11 +627,20 @@ static void ui_message(UINT msg, WPARAM keys, DWORD when, float *gx, float *gy)
                    (double)gx0, (double)gy0, (double)*gx, (double)*gy,
                    how == 1 ? "BY DRAG DISTANCE" : how == 2 ? "through the box" :
                    how == 3 ? "WORLD, MOVED OFF THE ENGINE'S INTERFACE" :
-                   how == 4 ? "WORLD, THE GAME'S WIDGET THERE HIDDEN" : "UNCHANGED",
+                   how == 4 ? "WORLD, THE GAME'S WIDGET THERE HIDDEN" :
+                   how == 5 ? "UNCHANGED, THE OPEN BOOK'S" : "UNCHANGED",
                    under ? (hud ? "bar" : "window") : "nothing", under - 1,
                    (double)r[0], (double)r[1], (double)r[2], (double)r[3],
                    dragBefore, g_drag, (double)drx, (double)dry, says,
                    !under ? "-" : u9gl_ui_picture_solid(under - 1, ux, uy) ? "solid" : "clear");
+        if (behind) {
+            hud = 0;
+            u9gl_ui_box_info(behind - 1, r, NULL, &hud);
+            u9gl_ui_diag_count();
+            u9log_line("UIMOUSE frame %u   behind the book there: %s %d [%.0f,%.0f-%.0f,%.0f], which would have"
+                       " sent grid x %.1f to %.1f", u9gl_ui_frame(), hud ? "bar" : "window", behind - 1,
+                       (double)r[0], (double)r[1], (double)r[2], (double)r[3], (double)gx0, (double)bookX);
+        }
     }
 }
 
@@ -666,6 +691,9 @@ static void report(void)
     if (g_hideReady)
         u9log_line("MOUSEMAP session: the game's widgets hidden for %u input events,"
                    " %u items aimed afresh on leaving the interface", g_marked, g_reaimed);
+    if (g_bookMsgs)
+        u9log_line("MOUSEMAP session: %u mouse messages left to an open book as they were, %u of them"
+                   " over a window or bar drawn behind it", g_bookMsgs, g_bookSaved);
 }
 
 static int near1(float a, float b) { float d = a - b; return d > -1.0f && d < 1.0f; }

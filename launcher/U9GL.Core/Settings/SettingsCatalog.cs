@@ -681,6 +681,13 @@ public static class SettingsCatalog
                 + "one degree.",
                 Works,
                 "levers can stop part way on a fast machine, as in the original game"),
+            FixGroup("fix-drop-cell", ["fix_drop_cell"],
+                "Dropped items stay where you drop them",
+                "In the backpack, a bag or the belt, an item let go between two spaces, just beside them "
+                + "or on a space already taken jumps to the first empty space, at the top left. This "
+                + "puts it in the empty space nearest the pointer instead.",
+                Works,
+                "an item dropped off a space jumps to the first empty one, as in the original game"),
             FixGroup("fix-door-portals", ["fix_door_portals"],
                 "Doors close off rooms properly",
                 "The game marks the doorway a shut door stands in as closed, and does not look through "

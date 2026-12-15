@@ -101,6 +101,7 @@ U9LOG_SRC="
     src/fix/soundcheck.c
     src/fix/doorfix.c
     src/fix/leverfix.c
+    src/fix/dropcell.c
     src/fix/portalfix.c
     src/fix/shrinewatch.c
     src/fix/lightwatch.c

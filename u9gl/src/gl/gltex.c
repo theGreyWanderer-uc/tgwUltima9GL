@@ -1592,7 +1592,8 @@ static int defringe_listed(int texId)
     static char list[256];
     static int read;
     if (!read) {
-        const char *s = u9cfg_str("gl_defringe_textures", "2553");
+        const char *s = u9cfg_str("gl_defringe_textures",
+                              "2553,5239,5240,5246,5310,5311,5312,5315,5316,6051,6425,6427,6431,7044");
         size_t i, n = 1;
         read = 1;
         list[0] = ',';
